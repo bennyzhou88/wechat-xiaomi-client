@@ -18,6 +18,7 @@ import time
 
 import cbexec
 import cbkeep
+import cbmcp
 import cbtalk
 
 log = logging.getLogger('codebuddy')
@@ -25,7 +26,9 @@ log = logging.getLogger('codebuddy')
 SAFE_TOOLS = ('Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch')
 HERE_MARK = '{{工作目录}}'           # 任务文字里说到工作文件夹的地方，两边路径不一样，用它代替
 KEEP_DAYS = 30                       # 这么久没用过的工作文件夹删掉（主控那边有原件）
-ACTIONS = ('about', 'sync', 'put', 'run', 'search', 'test', 'keep', 'kit', 'talks', 'talk')
+ACTIONS = ('about', 'sync', 'put', 'run', 'search', 'test', 'keep', 'kit', 'talks', 'talk', 'calendar')
+CALENDAR = 'wps-cleaning-calendar'     # 主控能直接用的插件只有这一个，动作也只有下面这几个
+CALENDAR_TOOLS = ('search_cleaning_tasks', 'list_contacts', 'create_cleaning_task', 'update_cleaning_task', 'delete_cleaning_task')
 KIT_FILE = 20 * 1024 * 1024           # 技能里比这还大的文件不给
 MISSING = '那台电脑上没装 CodeBuddy。在那台电脑上装：npm install -g @tencent-ai/codebuddy-code，再运行一次 codebuddy 登录'
 
@@ -41,6 +44,7 @@ class Host:
         self._locks = {}
         self._lock = threading.Lock()
         self.pool = cbkeep.Pool(self.options)
+        self.plugins = cbmcp.Plugins(self.home)
 
     def exe(self):
         return cbexec.find_exe(self.command)
@@ -58,6 +62,7 @@ class Host:
 
     def close(self):
         self.pool.close_all()
+        self.plugins.close()
 
     # ------------------------------------------------------------ 有什么
     def about(self, models=False):
@@ -90,6 +95,18 @@ class Host:
             if have.get(rel) != [st.st_size, ms]:
                 out['files'].append((rel, ms, p))
         return out
+
+    # ------------------------------------------------------------ 日历
+    def calendar(self, tool, args):
+        """直接用日历插件，不经过 CodeBuddy。返回插件给的 dict；'late' = 没等到回应，可能做了也可能没做。"""
+        if tool not in CALENDAR_TOOLS:
+            raise ValueError('日历不会做这个：%s' % str(tool)[:40])
+        try:
+            return self.plugins.call(CALENDAR, tool, dict(args))
+        except TimeoutError as e:
+            return {'late': str(e)}
+        except cbmcp.PluginError as e:
+            return {'error': str(e)}
 
     # ------------------------------------------------------------ 看干活的过程
     def _where(self, key):

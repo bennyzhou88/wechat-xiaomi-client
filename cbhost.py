@@ -18,13 +18,15 @@ import time
 
 import cbexec
 import cbkeep
+import cbtalk
 
 log = logging.getLogger('codebuddy')
 
 SAFE_TOOLS = ('Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch')
 HERE_MARK = '{{工作目录}}'           # 任务文字里说到工作文件夹的地方，两边路径不一样，用它代替
 KEEP_DAYS = 30                       # 这么久没用过的工作文件夹删掉（主控那边有原件）
-ACTIONS = ('about', 'sync', 'put', 'run', 'search', 'test', 'keep')
+ACTIONS = ('about', 'sync', 'put', 'run', 'search', 'test', 'keep', 'kit', 'talks', 'talk')
+KIT_FILE = 20 * 1024 * 1024           # 技能里比这还大的文件不给
 MISSING = '那台电脑上没装 CodeBuddy。在那台电脑上装：npm install -g @tencent-ai/codebuddy-code，再运行一次 codebuddy 登录'
 
 
@@ -66,6 +68,38 @@ class Host:
         if models:
             out['models'] = cbexec.models(exe)
         return out
+
+    def kit(self, have):
+        """专家的设定和技能原文，给主控那边的 OpenCode 用。have：它已经有的 {相对路径: [大小, 改动时间]}。
+        返回 {'all': 现在一共有哪些, 'files': 缺的、变了的 [(相对路径, 改动时间, 文件)]}。"""
+        src = {'agents/%s.md' % e['agent']: os.path.join(e['path'], 'agents', e['agent'] + '.md')
+               for e in cbexec.list_experts(self.home) if e['usable']}
+        for s in cbexec.list_skills(self.home):
+            d = os.path.join(self.home, 'skills', s['name'])
+            src.update(('skills/%s/%s' % (s['name'], rel), os.path.join(d, *rel.split('/')))
+                       for rel, v in cbexec.scan(d).items() if v[0] <= KIT_FILE)
+        out = {'all': [], 'files': []}
+        for rel, p in src.items():
+            try:
+                cbexec.safe_rel(rel)
+                st = os.stat(p)
+            except (OSError, ValueError):
+                continue
+            out['all'].append(rel)
+            ms = st.st_mtime_ns // 1000000
+            if have.get(rel) != [st.st_size, ms]:
+                out['files'].append((rel, ms, p))
+        return out
+
+    # ------------------------------------------------------------ 看干活的过程
+    def _where(self, key):
+        return os.path.join(self.folder, *cbexec.safe_rel(key).split('/'))
+
+    def talks(self, key):
+        return cbtalk.talks(self._where(key))
+
+    def talk(self, key, talk_id):
+        return cbtalk.talk(self._where(key), talk_id)
 
     # ------------------------------------------------------------ 工作文件夹
     def _dir(self, key):

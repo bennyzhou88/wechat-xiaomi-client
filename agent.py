@@ -206,7 +206,7 @@ class Agent:
             return {'status': self.status, 'logs': read_logs, 'restart': self.restart}[meth](*args, **kw)
         if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
             got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
-            if meth == 'run':
+            if meth in ('run', 'kit'):
                 got['files'] = [(rel, ms, L.File(p)) for rel, ms, p in got['files'] if readable(p)]
             return got
         if self.wx is None:

@@ -23,7 +23,7 @@ import os
 import shutil
 
 ADAPTER_FILES = ('wxport.py', 'wxlink.py', 'wxutil.py', 'wxbot.py', 'wechat_accounts.py', 'record_opener.py',
-                 'drivers/base.py', 'cbexec.py', 'cbkeep.py', 'cbhost.py')
+                 'drivers/base.py', 'cbexec.py', 'cbkeep.py', 'cbhost.py', 'cbtalk.py')
 
 LIVE = {
     '身份': ('nickname', 'account', 'reader'),

@@ -22,7 +22,7 @@ import contextlib
 import os
 import shutil
 
-ADAPTER_FILES = ('wxport.py', 'wxlink.py', 'wxutil.py', 'wxbot.py', 'wechat_accounts.py', 'record_opener.py',
+ADAPTER_FILES = ('wxport.py', 'wxlink.py', 'wxutil.py', 'wxbot.py', 'dbfast.py', 'wechat_accounts.py', 'record_opener.py',
                  'drivers/base.py', 'cbexec.py', 'cbkeep.py', 'cbhost.py', 'cbtalk.py', 'cbmcp.py')
 
 LIVE = {

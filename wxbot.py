@@ -78,6 +78,7 @@ from wechatauto import wxlog
 import wxport
 from wxutil import (is_wechat_asset_url, collapse_repeated_sentences, dedupe_repeated_parts,   # noqa: F401
                     acquire_instance_lock, release_instance_lock)
+import dbfast
 from drivers.base import install_wechatauto_lock, ui_operation
 
 
@@ -120,6 +121,7 @@ def _install_db_replace_retry():
             if not os.path.exists(dst):
                 raise
             log.debug("解密副本被占用，先用上一份副本（%s）：%s", rel, e)
+            dbfast.note_stale()
             conn = sqlite3.connect("file:%s?mode=ro" % dst, uri=True)
             conn.row_factory = sqlite3.Row
             tf = getattr(_wdb, "_sqlite_text_factory", None)
@@ -132,6 +134,7 @@ def _install_db_replace_retry():
 
 
 _install_db_replace_retry()
+dbfast.install()            # 库没变就不查，变了只更新变的页
 
 
 def _install_single_paste():

@@ -678,7 +678,9 @@ def db_for(acc):
     with _db_lock:
         db = _DBS.get(key)
         if db is None:
+            import dbfast
             from wechatauto.db import WeChatDB
+            dbfast.install()               # 配置页也用同一份解密副本，两边的做法要一样
             db = WeChatDB(db_dir=acc.db_root, account=acc.account)
             for k in [k for k in _DBS if k[0] == acc.account]:     # 微信重启过：旧的不要了
                 _DBS.pop(k, None)

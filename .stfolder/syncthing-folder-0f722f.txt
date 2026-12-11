@@ -1,5 +1,0 @@
-# This directory is a Syncthing folder marker.
-# Do not delete.
-
-folderID: ekeae-p2fe6
-created: 2026-12-11T14:32:10+08:00

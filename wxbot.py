@@ -27,6 +27,7 @@ wxbot —— 兼容层
     GetMoments() / GetNewMoments() / GetMomentInteractions() 朋友圈。
 """
 
+import contextlib
 import glob
 import logging
 import os
@@ -176,6 +177,92 @@ def _install_single_paste():
 
 
 _install_single_paste()
+
+
+def same_chat(a, b):
+    """两个聊天名是不是同一个：只比字和数字（表情、空格、标点界面上常显示不全），不认「包含」。"""
+    x, y = (re.sub(r"\W", "", str(s or "")).lower() for s in (a, b))
+    return x == y if x or y else str(a or "").strip() == str(b or "").strip()
+
+
+def _open_now(gui):
+    """界面上现在开着谁的聊天；读不到返回 None。"""
+    try:
+        uia = gui._get_uia()
+        return (uia.current_chat() or None) if uia is not None else None
+    except Exception:
+        return None
+
+
+def _install_right_chat():
+    """发错聊天（2026-12-11 实机：发给群的话进了当前开着的文件传输助手）。wechatauto 记着「上次打开的是谁」
+    （_current_chat），目标和它一样就不看界面、直接往框里贴；可它用另一条路切换聊天时不改这个记录，
+    于是「@群 A → 发给 B → 再发群 A」的第三条进了 B。这里：
+    * 按回车前再看一眼现在开着的是不是要发的人（gui._want），不是就清空、不发；
+    * 认聊天要名字一样，不认「包含」；面板里有东西不算打开了；切不过去就不贴附件。"""
+    try:
+        from wechatauto import guia as _g
+        cls = _g.WeChatGUI
+    except Exception:
+        return
+    if getattr(cls.click_send, "_wb_right", False):
+        return
+    old_send, old_paste = cls.click_send, cls._paste_attachment_and_send
+    old_is, old_sure = cls._chat_is_open, cls._chat_open_confirmed
+
+    def wrong(gui):
+        want, now = getattr(gui, "_want", None), _open_now(gui)
+        if not want or not now or same_chat(want, now):
+            return False
+        log.error("要发给「%s」，界面上开着的却是「%s」，没有发", want, now)
+        return True
+
+    def click_send(self, *a, **kw):
+        if wrong(self):
+            self._send_attempted, self._pending_text = False, None
+            self._current_chat = None
+            _clear_box(self)
+            return False
+        return old_send(self, *a, **kw)
+
+    def paste(self, *a, **kw):
+        return False if wrong(self) else old_paste(self, *a, **kw)
+
+    def is_open(self, name):
+        now = _open_now(self)
+        return same_chat(now, name) if now else old_is(self, name)
+
+    def confirmed(self, name):
+        ok = old_sure(self, name)
+        now = _open_now(self) if ok else None
+        return ok and (not now or same_chat(now, name))
+
+    def settle(self, who):
+        for _ in range(5):
+            opened = self.open_chat(who)
+            time.sleep(1.2)
+            if opened and self.get_input_box():
+                return True
+        return False
+
+    click_send._wb_right = True
+    cls.click_send, cls._paste_attachment_and_send = click_send, paste
+    cls._chat_is_open, cls._chat_open_confirmed, cls._open_chat_and_settle = is_open, confirmed, settle
+
+
+def _clear_box(gui):
+    """把输入框里我们打的字清掉，别留成草稿。"""
+    from wechatauto import guia as _g
+    try:
+        box = gui.get_input_box()
+        if box and gui.focus_input(box):
+            gui._input.key(_g.VK_A, ctrl=True)
+            gui._input.key(_g.VK_DELETE)
+    except Exception as e:
+        log.warning("清空输入框失败: %s", e)
+
+
+_install_right_chat()
 
 
 def _install_all_screens_grab():
@@ -1751,13 +1838,49 @@ class WeChat(_BaseWeChat):
 
     # 发送会动鼠标/键盘/剪贴板：拿全局界面锁，和企业微信驱动排队（drivers/base.py）
     def SendMsg(self, msg, who=None, **kwargs):
+        """发出去了返回 True，没发返回 False；按了回车又说不清成没成抛 wxport.Uncertain（不许自动重发）。"""
         who = self._display_name(who)
         at = kwargs.pop("at", None)
-        with ui_operation("个微发消息"):
+        with ui_operation("个微发消息"), self._aim(who):
+            since = time.time()
             if at:
                 member = at[0] if isinstance(at, (list, tuple)) else at
-                return self._send_at(str(member), msg, who)
-            return super().SendMsg(msg, who=who, **kwargs)
+                ok = self._send_at(str(member), msg, who)
+            else:
+                got = super().SendMsg(msg, who=who, **kwargs)
+                ok = None if not got and "已尝试发送" in str((got or {}).get("message")) else bool(got)
+                if ok is False:
+                    log.warning("没发给 %s：%s", who, (got or {}).get("message"))
+            if ok is None:
+                if not self._landed(who, msg, since):
+                    raise wxport.Uncertain("按了发送，但没看到消息出去，请到微信里看一眼")
+                ok = True
+            return ok
+
+    @contextlib.contextmanager
+    def _aim(self, who):
+        """每次发送前后：忘掉 wechatauto 记的「上次打开的是谁」，逼它看界面；发送时记着要发给谁。"""
+        gui = self._gui
+        gui._want, gui._current_chat, gui._last_input_box = who, None, None
+        try:
+            yield
+        finally:
+            gui._want = gui._current_chat = gui._last_input_box = None
+
+    def _landed(self, who, text, since, wait=4.0):
+        """聊天记录里有没有刚发的这句。"""
+        tail = re.sub(r"\W", "", str(text or ""))[-30:]
+        end = time.time() + wait
+        while True:
+            try:
+                for x in self.GetRecentItems(who, since - 3, 20) or []:
+                    if x.get("self") and tail and tail in re.sub(r"\W", "", x.get("text") or ""):
+                        return True
+            except Exception as e:
+                log.debug("核对发出去没有时读库失败：%s", e)
+            if time.time() >= end:
+                return False
+            time.sleep(0.6)
 
     def _send_at(self, member, text, who):
         """群里真 @ 某人再发文字。
@@ -1765,7 +1888,8 @@ class WeChat(_BaseWeChat):
         wechatauto 自带的 at_member 选中成员后，粘贴正文前会按 Ctrl+A、Delete 清空输入框，
         把刚选好的「@某人」也删掉了，结果发出去的消息没有 @（2026-12-03 实机发现）。
         这里自己做：清空 → 打「@」→ 在弹出的成员列表里 OCR 找到这个人点一下 → 直接粘贴正文（不清空）→ 回车。
-        找不到这个人时抛 RuntimeError，输入框收拾干净，调用方改成文字「@名字」再发。
+        找不到这个人、没切到这个群、没发出去时抛 RuntimeError，输入框收拾干净，调用方改成文字「@名字」再发。
+        返回 True = 发了；None = 按了回车但框没清空，要到聊天记录里核对。
         """
         from wechatauto import guia as _g
         from wechatauto import rhythm as _rhythm
@@ -1773,8 +1897,12 @@ class WeChat(_BaseWeChat):
         if not gui.ensure_visible():
             raise RuntimeError("微信窗口不可见（可能锁屏）")
         if who:
-            gui.open_chat(who)
+            if not gui.open_chat(who):
+                raise RuntimeError(f"没能切到「{who}」")
             time.sleep(0.8)
+        now = _open_now(gui)
+        if who and now and not same_chat(now, who):
+            raise RuntimeError(f"没能切到「{who}」，现在开着的是「{now}」")
         box = gui.get_input_box()
         if not box or not gui.focus_input(box):
             raise RuntimeError("找不到输入框")
@@ -1805,18 +1933,23 @@ class WeChat(_BaseWeChat):
             time.sleep(0.6)
         gui._pending_text = None                  # 框里是「@某人 正文」，跳过逐字比对
         gui._last_input_box = box
-        gui.click_send()
-        return True
+        if gui.click_send():
+            return True
+        if getattr(gui, "_send_attempted", False):
+            return None
+        _clear_box(gui)
+        raise RuntimeError("没发出去")          # 2026-12-11 实机：以前不看结果，没发也当成发了
 
     def SendFiles(self, filepath, who=None, **kwargs):
         who = self._display_name(who)
-        with ui_operation("个微发文件"):
+        with ui_operation("个微发文件"), self._aim(who):
             if isinstance(filepath, str) and filepath.lower().endswith(_IMG_EXTS):
                 try:
-                    return self._gui.send_image(filepath, who)
+                    return bool(self._gui.send_image(filepath, who))
                 except Exception as e:
                     log.warning("send_image 失败，回退为文件发送: %s", e)
-            return super().SendFiles(filepath, who=who, **kwargs)
+            self._gui._current_chat = None
+            return bool(super().SendFiles(filepath, who=who, **kwargs))
 
     # ----------------------------------------------------------- 会话/窗口
 

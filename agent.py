@@ -2,7 +2,7 @@
 """
 微信小秘 · 被控端：跑在登录着微信的电脑上，主动连到主控，照主控说的操作微信。
 
-只做 wxport.py 里列出来的那些动作，别的一概不认。由 run.py 启动；要重启时以 75 退出，run.py 再拉起来。
+只做 wxport.py 里列出来的那些动作、cbhost.py 里的派活，别的一概不认。由 run.py 启动；要重启时以 75 退出，run.py 再拉起来。
 """
 import collections
 import contextlib
@@ -23,6 +23,7 @@ for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程
         sys.path.insert(0, _p)
         break
 
+import cbhost                 # noqa: E402
 import wxlink as L            # noqa: E402
 import wxport                 # noqa: E402
 
@@ -62,6 +63,15 @@ def files_in(x):
     return x
 
 
+def readable(path):
+    try:
+        with open(path, 'rb'):
+            return True
+    except OSError:
+        log.warning('这个文件打不开，没传回去：%s', os.path.basename(path))
+        return False
+
+
 class App:
     """主控上的一个程序（机器人、配置页各一个）。"""
 
@@ -83,9 +93,10 @@ class App:
 
 
 class Agent:
-    def __init__(self, name, folder, open_wechat):
-        """open_wechat()：接上本机的微信，返回 wxbot.WeChat；还不行就抛错（文字给人看）。"""
-        self.name, self.folder = name, folder
+    def __init__(self, name, folder, open_wechat, experts=None):
+        """open_wechat()：接上本机的微信，返回 wxbot.WeChat；还不行就抛错（文字给人看）。
+        experts：cbhost.Host，用这台电脑上的 CodeBuddy 干活。"""
+        self.name, self.folder, self.experts = name, folder, experts
         self._open = open_wechat
         self.wx = None
         self.why = '正在接微信'
@@ -130,7 +141,9 @@ class Agent:
         return {'ver': version(), 'run': self.run_id, 'ready': self.wx is not None, 'why': self.why, 'account': acc,
                 'started': self.started, 'host': os.environ.get('COMPUTERNAME', ''), 'pid': os.getpid(),
                 'listen': len(getattr(self.wx, 'listen', None) or {}), 'last_in': self.last_in,
-                'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ)}}
+                'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
+                                                  'CodeBuddy': list(cbhost.ACTIONS) if self.experts else []},
+                'codebuddy': bool(self.experts and self.experts.exe())}
 
     def report(self):
         w = self.wire
@@ -184,13 +197,18 @@ class Agent:
         raise LookupError('这条消息找不到了')
 
     # ------------------------------------------------------------ 动作
-    def do(self, app, name, args, kw, tmp):
+    def do(self, app, name, args, kw, tmp, say=None):
         kind, _, meth = str(name).partition('.')
         if kind == 'ctl':
             if meth == 'hello':
                 app.me = str(args[0] or '')
                 return True
             return {'status': self.status, 'logs': read_logs, 'restart': self.restart}[meth](*args, **kw)
+        if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
+            got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
+            if meth == 'run':
+                got['files'] = [(rel, ms, L.File(p)) for rel, ms, p in got['files'] if readable(p)]
+            return got
         if self.wx is None:
             raise RuntimeError('被控端上的微信还没准备好：' + self.why)
         wx = self.wx
@@ -283,7 +301,7 @@ class Agent:
         try:
             w.send(app.id, obj, self._hook)
             return True
-        except (L.LinkError, TypeError, ValueError) as e:
+        except (L.LinkError, TypeError, ValueError, FileNotFoundError, PermissionError) as e:
             if obj.get('t') == 'ret' and 'err' not in obj:
                 self._send(app, {'t': 'ret', 'id': obj['id'], 'err': {'type': 'LinkError', 'msg': str(e)}})
             else:
@@ -319,10 +337,13 @@ class Agent:
             p = app.inbox.take(*f)
             ins.append(os.path.dirname(p))
             return p
+
+        def say(text):
+            self._send(app, {'t': 'say', 'id': d['id'], 'text': text})
         try:
             args = L.decode(d.get('args') or [], take, self._message)
             kw = L.decode(d.get('kw') or {}, take, self._message)
-            ret = {'t': 'ret', 'id': d['id'], 'ok': self.do(app, d['name'], args, kw, rec['dir'])}
+            ret = {'t': 'ret', 'id': d['id'], 'ok': self.do(app, d['name'], args, kw, rec['dir'], say)}
         except L.Incomplete as e:                  # 文件只到了半截：忘掉这次，等它用同一个编号再传
             with app.lock:
                 app.calls.pop(d['id'], None)
@@ -454,7 +475,8 @@ def setup_logging():
 
 
 def load_config():
-    """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢。"""
+    """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢、
+    allow_tools 专家还能用哪些工具、codebuddy 命令的位置、workbuddy_home（后三个一般不用写）。"""
     with open(os.path.join(HERE, 'config.json'), encoding='utf-8-sig') as f:
         return json.load(f)
 
@@ -474,12 +496,14 @@ def main():
     def open_wechat():
         import wxbot
         return wxbot.create_wechat(str(cfg.get('account') or ''))
+    host = cbhost.Host(os.path.join(HERE, 'work'), cfg.get('codebuddy'), cfg.get('workbuddy_home'), cfg.get('allow_tools'))
     a = Agent(str(cfg.get('name') or os.environ.get('COMPUTERNAME') or '被控端'),
-              os.path.join(HERE, 'temp'), open_wechat)
+              os.path.join(HERE, 'temp'), open_wechat, host)
     try:
         code = a.run(urls, token)
     except KeyboardInterrupt:
         code = 0
+    host.close()
     logging.shutdown()
     os._exit(code or 0)                            # 微信监听的线程不等
 

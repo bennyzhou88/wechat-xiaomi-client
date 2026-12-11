@@ -3,4 +3,5 @@ config.json
 config.json.*
 logs/
 temp/
+work/
 requirements.installed.txt

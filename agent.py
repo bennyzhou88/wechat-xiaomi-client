@@ -18,12 +18,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程序里面，共用的文件在上一层
     if os.path.exists(os.path.join(_p, 'wxlink.py')):
         sys.path.insert(0, _p)
         break
 
 import cbhost                 # noqa: E402
+import upgrade                # noqa: E402
 import wxlink as L            # noqa: E402
 import wxport                 # noqa: E402
 
@@ -32,6 +34,7 @@ RESTART = 75
 KEEP_APP = 600                # 主控那边的程序断了这么久没回来，就不再替它攒消息
 REPORT = 20                   # 每隔多少秒报一次状态
 MAX_EVENTS = 2000
+BUSY = 30 * 60                 # 换新版前等手上的活做完，最多等这么久
 
 MSG_PLAIN = {'raw_content', 'msg_source', 'merge_lines', 'merge_missing', 'voice_text', 'voice_note', 'tickle',
              'select_option'}
@@ -123,11 +126,31 @@ class Accounts:
         return WA.flash(str(account or ''))
 
 
+class Updater:
+    """收主控传来的新版（upgrade.py）。check()：新版连上主控后再试一下操作微信的部分能不能导入，不行抛错。"""
+
+    def __init__(self, here, token, allow=True, check=None):
+        self.here, self.token, self.check = here, token, check or (lambda: None)
+        self.why = ''                              # 为什么不能从主控更新
+        if not allow:
+            self.why = '那台的 config.json 里不许远程更新'
+        elif not os.path.exists(os.path.join(here, 'wxlink.py')):
+            self.why = '那台跑的是开发用的文件夹，不从这里更新'
+        elif not os.environ.get(upgrade.ENV):
+            self.why = '那台的被控端要先关掉黑窗口、重新双击一次「启动.bat」'
+
+    def view(self):
+        j = upgrade.read(self.here)
+        return {'why': self.why, **{k: j.get(k) or '' for k in ('id', 'ver', 'state', 'text')}}
+
+
 class Agent:
-    def __init__(self, name, folder, open_wechat, experts=None, accounts=None):
+    def __init__(self, name, folder, open_wechat, experts=None, accounts=None, updater=None):
         """open_wechat()：接上本机的微信，返回 wxbot.WeChat；还不行就抛错（文字给人看）。
         experts：cbhost.Host，用这台电脑上的 CodeBuddy 干活。"""
-        self.name, self.folder, self.experts, self.accounts = name, folder, experts, accounts
+        self.name, self.folder, self.experts, self.accounts, self.updater = name, folder, experts, accounts, updater
+        self._jobs = set()                         # 正在做的活（不算问状态这些）
+        self._updating = threading.Lock()
         self._open = open_wechat
         self.wx = None
         self.why = '正在接微信'
@@ -175,7 +198,8 @@ class Agent:
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
-                'codebuddy': bool(self.experts and self.experts.exe())}
+                'codebuddy': bool(self.experts and self.experts.exe()),
+                'update': self.updater.view() if self.updater else None}
 
     def report(self):
         w = self.wire
@@ -244,6 +268,8 @@ class Agent:
                 return self.restart()
             if meth == 'flash' and self.accounts:
                 return self.accounts.flash(*args)
+            if meth == 'update' and self.updater:
+                return self.update(*args)
             return {'status': self.status, 'logs': read_logs, 'restart': self.restart}[meth](*args, **kw)
         if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
             got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
@@ -321,6 +347,55 @@ class Agent:
                     return
                 app.sent = ev['seq']
 
+    def update(self, raw, mac, files):
+        """主控传来新版：核对、收好，等手上的活做完就重启换上。"""
+        u = self.updater
+        if u.why:
+            raise ValueError(u.why)
+        if not self._updating.acquire(blocking=False):
+            raise ValueError('正在更新')
+        try:
+            upgrade.stage(u.here, u.token, self.run_id, raw, mac, files)
+        except BaseException:
+            self._updating.release()
+            raise
+        log.info('收到新版 %s，等手上的活做完就换上', upgrade.read(u.here).get('ver'))
+        threading.Thread(target=self._change, name='update', daemon=True).start()
+        return True
+
+    def _change(self):
+        end, free = time.time() + BUSY, 0
+        while free < 2 and time.time() < end and self.exit_code is None:
+            free = 0 if self._jobs else free + 1
+            time.sleep(1)
+        if free < 2:
+            upgrade.mark(self.updater.here, 'failed', '一直在忙，没找到空当')
+            self._updating.release()
+            self.report()
+            return
+        upgrade.mark(self.updater.here, 'ready')
+        self.restart()
+
+    def _settle(self):
+        """新版连上主控了：操作微信的部分也能导入，才算换好；不行就退出，run.py 会换回原来的。"""
+        u = self.updater
+        if u is None or not upgrade.trial(u.here):
+            return
+        try:
+            u.check()
+        except Exception as e:
+            log.exception('新版有问题，换回原来的')
+            upgrade.write(u.here, dict(upgrade.read(u.here), why='新版有问题：%s' % str(e)[:150]))
+            self.exit_code = 1
+            w = self.wire
+            if w is not None:
+                with contextlib.suppress(Exception):
+                    w.ws.close()
+            return
+        upgrade.mark(u.here, 'ok')
+        log.info('更新好了：%s', version())
+        self.report()
+
     def restart(self):
         log.info('主控让重启')
 
@@ -371,6 +446,15 @@ class Agent:
         self._pool.submit(self._run, app, d, rec)
 
     def _run(self, app, d, rec):
+        if str(d.get('name')).startswith('ctl.'):
+            return self._work(app, d, rec)
+        self._jobs.add(d['id'])
+        try:
+            self._work(app, d, rec)
+        finally:
+            self._jobs.discard(d['id'])
+
+    def _work(self, app, d, rec):
         os.makedirs(rec['dir'], exist_ok=True)
         ins = []
 
@@ -465,6 +549,7 @@ class Agent:
                     L.greet(ws, token, 'client', self.name, ver=version())
                     self.up_at = time.time()
                     self.wire, self.hub, shown, wait = L.Wire(ws), url, '', 1
+                    threading.Thread(target=self._settle, name='settle', daemon=True).start()
                     i -= 1                         # 连得上的这个地址，下次先试它
                     log.info('已连上主控：%s', url)
                     self.report()
@@ -529,7 +614,7 @@ def setup_logging():
 
 def load_config():
     """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢、
-    allow_tools 专家还能用哪些工具、codebuddy 命令的位置、workbuddy_home（后三个一般不用写）。"""
+    allow_tools 专家还能用哪些工具、allow_update 写 false 就不许主控更新这里的程序、codebuddy 命令的位置、workbuddy_home（后三个一般不用写）。"""
     with open(os.path.join(HERE, 'config.json'), encoding='utf-8-sig') as f:
         return json.load(f)
 
@@ -550,9 +635,14 @@ def main():
         import wxbot
         keep_logging()
         return wxbot.create_wechat(str(cfg.get('account') or ''))
+
+    def check():
+        import wxbot                               # noqa: F401
+        keep_logging()
     host = cbhost.Host(os.path.join(HERE, 'work'), cfg.get('codebuddy'), cfg.get('workbuddy_home'), cfg.get('allow_tools'))
     a = Agent(str(cfg.get('name') or os.environ.get('COMPUTERNAME') or '被控端'),
-              os.path.join(HERE, 'temp'), open_wechat, host, Accounts(os.path.join(HERE, 'config.json')))
+              os.path.join(HERE, 'temp'), open_wechat, host, Accounts(os.path.join(HERE, 'config.json')),
+              Updater(HERE, token, cfg.get('allow_update') is not False, check))
     try:
         code = a.run(urls, token)
     except KeyboardInterrupt:

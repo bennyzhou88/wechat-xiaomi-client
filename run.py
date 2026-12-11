@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""被控端的启动和守护：第一次问连接码、装依赖，然后一直看着 agent.py，退了就再拉起来。"""
+"""被控端的启动和守护：第一次问连接码、装依赖，然后一直看着 agent.py，退了就再拉起来；
+主控传来新版时由它换上，换上不行就换回来（upgrade.py）。它自己换了新的，要关掉窗口重开才用上。"""
 import ctypes
 import filecmp
 import json
@@ -8,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import time
+
+import upgrade
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (HERE, os.path.dirname(HERE)):
@@ -32,6 +35,38 @@ def deps():
         return False
     shutil.copyfile(REQ, STAMP)
     return True
+
+
+def ready():
+    """换新版（有的话）+ 装依赖；新版要的装不上就换回原来的。"""
+    upgrade.begin(HERE)
+    return deps() or (upgrade.back(HERE, '新版要的组件没装上，多半是网络不通') and deps())
+
+
+def watch():
+    """打开 agent.py，等它退出。刚换上新版、迟迟没连上主控的，关掉换回原来的。"""
+    begin = time.time()
+    p = subprocess.Popen([sys.executable, os.path.join(HERE, 'agent.py')], cwd=HERE, env=dict(os.environ, **{upgrade.ENV: '1'}))
+    try:
+        while True:
+            try:
+                code = p.wait(5)
+                break
+            except subprocess.TimeoutExpired:
+                if time.time() - begin > upgrade.TRIAL and upgrade.trial(HERE):
+                    p.kill()
+                    p.wait()
+                    upgrade.back(HERE, '换上以后 %d 分钟没连上主控' % (upgrade.TRIAL // 60))
+                    return RESTART
+    except KeyboardInterrupt:
+        try:
+            p.wait(5)                              # 它也收到了 Ctrl+C，自己会退
+        except subprocess.TimeoutExpired:
+            p.kill()
+        raise
+    if code not in (0, RESTART) and upgrade.trial(HERE) and upgrade.back(HERE, '新版打开就出错退出（%s）' % code):
+        return RESTART
+    return code
 
 
 def setup():
@@ -64,7 +99,7 @@ def main():
     if os.name == 'nt':
         ctypes.windll.kernel32.SetConsoleTitleW('微信小秘 · 被控端')
     os.chdir(HERE)
-    if not deps():
+    if not ready():
         return 1
     if '--code' in sys.argv:                       # 换主控、换了口令：重新填连接码
         os.path.exists(CONFIG) and os.replace(CONFIG, CONFIG + '.bak')
@@ -73,11 +108,13 @@ def main():
     quick = 0
     while True:
         begin = time.time()
-        code = subprocess.call([sys.executable, os.path.join(HERE, 'agent.py')], cwd=HERE)
+        code = watch()
         if code == 0:
             return 0
         if code == RESTART:
             print('正在重启……', flush=True)
+            while not ready():
+                time.sleep(60)
             continue
         quick = quick + 1 if time.time() - begin < 30 else 0
         wait = min(10 * (quick + 1), 120)

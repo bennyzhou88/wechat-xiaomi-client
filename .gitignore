@@ -4,5 +4,6 @@ config.json.*
 logs/
 temp/
 work/
+update/
 requirements.installed.txt
 *.wbkey

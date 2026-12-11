@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+config.py
+*.json.local
+*.key
+*.db
+*.log
+logs/
+workspace/
+keys.json
+.stfolder/
+*.sync-conflict-*
+.claude/

@@ -795,6 +795,36 @@ def find_window_for_account(account_dir):
     return 0
 
 
+def describe_all():
+    """给配置页列出来选：[{account, wxid, nickname, label, pid, x, y, w, h}]。"""
+    out = []
+    for a in running_accounts():
+        x, y, r, b = a.rect
+        out.append({'account': a.account, 'wxid': a.wxid, 'nickname': a.nickname, 'label': a.label(), 'pid': a.pid,
+                    'x': x, 'y': y, 'w': r - x, 'h': b - y})
+    return out
+
+
+def is_target(item, target):
+    """describe_all 里的这一个是不是设置里写的那个号。"""
+    return matches(Account(pid=0, hwnd=0, account=item['account'], db_root='', rect=(0, 0, 0, 0), wxid=item['wxid'],
+                           nickname=item['nickname']), target)
+
+
+def flash(account_dir):
+    """让这个号的微信窗口在任务栏闪几下（不点击、不切换焦点）。没找到窗口返回 False。"""
+    hwnd = find_window_for_account(account_dir)
+    if not hwnd:
+        return False
+
+    class FLASHWINFO(ctypes.Structure):
+        _fields_ = [('cbSize', ctypes.c_uint), ('hwnd', ctypes.c_void_p), ('dwFlags', ctypes.c_uint),
+                    ('uCount', ctypes.c_uint), ('dwTimeout', ctypes.c_uint)]
+    info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 3, 6, 0)   # 3 = 标题栏 + 任务栏按钮
+    ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+    return True
+
+
 # ------------------------------------------------------------------ 从微信里挑人（配置页用）
 def open_people_db(target):
     """配置页用：只读地打开这套程序管的那个号。返回 (wxport.Reader, 错误说明)。"""

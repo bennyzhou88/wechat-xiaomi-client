@@ -46,6 +46,10 @@ READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get
 MEDIA = ('image', 'voice')
 
 
+class NotReady(RuntimeError):
+    """微信现在用不了（被控端没连着、那边没登录、换了号），不是某个聊天读不了：要等着，不能当成读不了跳过去。"""
+
+
 class Uncertain(RuntimeError):
     """不知道发没发出去（微信在另一台电脑上，中途断了）。不能自动重发，免得对方收到两遍。"""
 

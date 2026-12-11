@@ -5,3 +5,4 @@ logs/
 temp/
 work/
 requirements.installed.txt
+*.wbkey

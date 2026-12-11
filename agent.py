@@ -92,11 +92,42 @@ class App:
         self.lock = threading.RLock()
 
 
+class Accounts:
+    """这台电脑上开着的几个微信：列出来、选管哪一个（写进 config.json 的 account）、闪窗口。"""
+
+    def __init__(self, path):
+        self.path = path
+
+    def current(self):
+        with open(self.path, encoding='utf-8-sig') as f:
+            return str(json.load(f).get('account') or '')
+
+    def list(self):
+        import wechat_accounts as WA
+        cur = self.current()
+        return {'current': cur, 'accounts': [dict(a, selected=bool(cur) and WA.is_target(a, cur))
+                                             for a in WA.describe_all()]}
+
+    def choose(self, value):
+        with open(self.path, encoding='utf-8-sig') as f:
+            cfg = json.load(f)
+        cfg['account'] = str(value or '').strip()[:80]
+        with open(self.path + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(self.path + '.tmp', self.path)
+        log.info('主控选了管哪个微信：%s', cfg['account'] or '（不指定）')
+
+    @staticmethod
+    def flash(account):
+        import wechat_accounts as WA
+        return WA.flash(str(account or ''))
+
+
 class Agent:
-    def __init__(self, name, folder, open_wechat, experts=None):
+    def __init__(self, name, folder, open_wechat, experts=None, accounts=None):
         """open_wechat()：接上本机的微信，返回 wxbot.WeChat；还不行就抛错（文字给人看）。
         experts：cbhost.Host，用这台电脑上的 CodeBuddy 干活。"""
-        self.name, self.folder, self.experts = name, folder, experts
+        self.name, self.folder, self.experts, self.accounts = name, folder, experts, accounts
         self._open = open_wechat
         self.wx = None
         self.why = '正在接微信'
@@ -142,7 +173,8 @@ class Agent:
                 'started': self.started, 'host': os.environ.get('COMPUTERNAME', ''), 'pid': os.getpid(),
                 'listen': len(getattr(self.wx, 'listen', None) or {}), 'last_in': self.last_in,
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
-                                                  'CodeBuddy': list(cbhost.ACTIONS) if self.experts else []},
+                                                  'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
+                                                  '账号': self.accounts is not None},
                 'codebuddy': bool(self.experts and self.experts.exe())}
 
     def report(self):
@@ -203,6 +235,15 @@ class Agent:
             if meth == 'hello':
                 app.me = str(args[0] or '')
                 return True
+            if meth == 'accounts' and self.accounts:       # 这三样不用等微信接好：接不好往往就是因为没选
+                got = self.accounts.list()
+                got['using'] = self.wx.account.account if self.wx is not None else ''
+                return got
+            if meth == 'account' and self.accounts:
+                self.accounts.choose(*args)
+                return self.restart()
+            if meth == 'flash' and self.accounts:
+                return self.accounts.flash(*args)
             return {'status': self.status, 'logs': read_logs, 'restart': self.restart}[meth](*args, **kw)
         if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
             got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
@@ -210,10 +251,10 @@ class Agent:
                 got['files'] = [(rel, ms, L.File(p)) for rel, ms, p in got['files'] if readable(p)]
             return got
         if self.wx is None:
-            raise RuntimeError('被控端上的微信还没准备好：' + self.why)
+            raise wxport.NotReady('被控端上的微信还没准备好：' + self.why)
         wx = self.wx
         if app.me and wx.account.wxid and wx.account.wxid != app.me:
-            raise RuntimeError('被控端上登录的微信换了（现在是 %s），请重启机器人' % wx.account.label())
+            raise wxport.NotReady('被控端上登录的微信换了（现在是 %s），请重启机器人' % wx.account.label())
         if kind == 'wx' and meth in {x for v in wxport.LIVE.values() for x in v} - NOT_CALLABLE:
             if meth == 'AddListenChat':
                 return self._listen(app, *args)
@@ -498,7 +539,7 @@ def main():
         return wxbot.create_wechat(str(cfg.get('account') or ''))
     host = cbhost.Host(os.path.join(HERE, 'work'), cfg.get('codebuddy'), cfg.get('workbuddy_home'), cfg.get('allow_tools'))
     a = Agent(str(cfg.get('name') or os.environ.get('COMPUTERNAME') or '被控端'),
-              os.path.join(HERE, 'temp'), open_wechat, host)
+              os.path.join(HERE, 'temp'), open_wechat, host, Accounts(os.path.join(HERE, 'config.json')))
     try:
         code = a.run(urls, token)
     except KeyboardInterrupt:

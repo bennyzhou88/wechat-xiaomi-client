@@ -43,7 +43,7 @@ READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get
         'search_contact', 'get_groups', 'get_group_members', 'get_messages', 'page', 'count_by_year', 'count_each',
         'own_moments', 'media')
 
-MEDIA = ('image', 'voice')
+MEDIA = ('image', 'voice', 'file')
 
 
 class NotReady(RuntimeError):
@@ -97,6 +97,10 @@ class Media:
             with contextlib.suppress(OSError):
                 os.remove(p[:-4] + '.silk')
         return p
+
+    def file(self, chat, shard, local_id, folder):
+        """聊天里的一个文件；微信没下载过、已经清掉的返回 None。"""
+        return self._m.download_file(chat, local_id, save_dir=folder, shard=shard)
 
 
 class Reader:

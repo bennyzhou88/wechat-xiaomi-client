@@ -1,0 +1,488 @@
+# -*- coding: utf-8 -*-
+"""
+微信小秘 · 被控端：跑在登录着微信的电脑上，主动连到主控，照主控说的操作微信。
+
+只做 wxport.py 里列出来的那些动作，别的一概不认。由 run.py 启动；要重启时以 75 退出，run.py 再拉起来。
+"""
+import collections
+import contextlib
+import json
+import logging
+import logging.handlers
+import os
+import shutil
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程序里面，共用的文件在上一层
+    if os.path.exists(os.path.join(_p, 'wxlink.py')):
+        sys.path.insert(0, _p)
+        break
+
+import wxlink as L            # noqa: E402
+import wxport                 # noqa: E402
+
+log = logging.getLogger('client')
+RESTART = 75
+KEEP_APP = 600                # 主控那边的程序断了这么久没回来，就不再替它攒消息
+REPORT = 20                   # 每隔多少秒报一次状态
+MAX_EVENTS = 2000
+
+MSG_PLAIN = {'raw_content', 'msg_source', 'merge_lines', 'merge_missing', 'voice_text', 'voice_note', 'tickle',
+             'select_option'}
+# 会给出文件的动作 → 它用哪个参数收「放哪」（None = 没有这个参数）
+MSG_FILES = {'save_emoji': 'folder', 'download': None, 'local_file_path': None, 'video_thumbnail': None,
+             'capture': 'save_dir', 'merge_media': 'save_dir'}
+WX_FILES = {'DownloadItemMedia', 'FetchImageOriginal'}
+NOT_CALLABLE = {'nickname', 'account', 'reader', 'listen', 'self_wxid', 'media'}
+
+
+def version():
+    try:
+        with open(os.path.join(HERE, 'VERSION'), encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return '开发'
+
+
+def files_in(x):
+    """结果里指向本机文件的路径标出来，跟着一起传。"""
+    if isinstance(x, str) and os.path.isabs(x) and os.path.isfile(x):
+        return L.File(x)
+    if isinstance(x, tuple):
+        return tuple(files_in(i) for i in x)
+    if isinstance(x, list):
+        return [files_in(i) for i in x]
+    if isinstance(x, dict):
+        return {k: files_in(v) for k, v in x.items()}
+    return x
+
+
+class App:
+    """主控上的一个程序（机器人、配置页各一个）。"""
+
+    def __init__(self, aid, folder):
+        self.id = aid
+        self.folder = os.path.join(folder, aid.hex()[:12])
+        self.known = False                         # 打过招呼了
+        self.me = ''                               # 它管的微信号；这里登录的换了就不听它的
+        self.inbox = L.Inbox(os.path.join(self.folder, 'in'))
+        self.calls = collections.OrderedDict()     # 编号 → {'state','ret','dir'}
+        self.events = collections.deque()
+        self.seq = 0
+        self.sent = 0                              # 这条连接上已经发到第几条
+        self.sending = threading.Lock()
+        self.seen = time.time()
+        self.done_in = []                          # 用完的、对方传来的文件 [(时间, 文件夹)]
+        self.subs = {}                             # 聊天 wxid → 登记时用的名字
+        self.lock = threading.RLock()
+
+
+class Agent:
+    def __init__(self, name, folder, open_wechat):
+        """open_wechat()：接上本机的微信，返回 wxbot.WeChat；还不行就抛错（文字给人看）。"""
+        self.name, self.folder = name, folder
+        self._open = open_wechat
+        self.wx = None
+        self.why = '正在接微信'
+        self.run_id = uuid.uuid4().hex
+        self.started = time.time()
+        self.last_in = self.last_out = 0
+        self.apps = {}
+        self.wire = None
+        self.up_at = 0                             # 什么时候连上主控的
+        self.hub = ''
+        self._lock = threading.RLock()
+        self._listen_lock = threading.Lock()
+        self._msgs = collections.OrderedDict()     # 传出去过的消息，主控回头要附件时找得到
+        self._pool = ThreadPoolExecutor(16, thread_name_prefix='call')
+        self.exit_code = None
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder, exist_ok=True)
+
+    # ------------------------------------------------------------ 微信
+    def keep_wechat(self, every=15):
+        """一直试到接上微信（没登录就等登录）。"""
+        while self.wx is None and self.exit_code is None:
+            try:
+                self.wx = self._open()
+                self.why = ''
+                log.info('微信接好了：%s', self.wx.account.label())
+                self.report()
+            except Exception as e:
+                why = str(e).replace('请在配置页「微信账号」里选一个，或在', '请在').replace('config.py', 'config.json') \
+                    .replace('WECHAT_ACCOUNT', 'account')
+                if why != self.why:
+                    self.why = why
+                    log.warning('微信还没接上：%s', why)
+                    self.report()
+                time.sleep(every)
+
+    def status(self):
+        a = getattr(self.wx, 'account', None)
+        acc = {}
+        if a is not None:
+            acc = {'label': a.label(), 'account': a.account, 'wxid': a.wxid, 'nickname': self.wx.nickname}
+        return {'ver': version(), 'run': self.run_id, 'ready': self.wx is not None, 'why': self.why, 'account': acc,
+                'started': self.started, 'host': os.environ.get('COMPUTERNAME', ''), 'pid': os.getpid(),
+                'listen': len(getattr(self.wx, 'listen', None) or {}), 'last_in': self.last_in,
+                'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ)}}
+
+    def report(self):
+        w = self.wire
+        if w is not None:
+            with contextlib.suppress(Exception):
+                w.send(L.ZERO, self.status())
+
+    # ------------------------------------------------------------ 消息对象怎么传
+    def _snapshot(self, m):
+        chat = getattr(m, '_chat', None)
+        ref = {'o': 'L' if hasattr(chat, 'Poke') else 'I', 'chat': str(getattr(chat, '_wxid', '') or ''),
+               'who': str(getattr(chat, 'who', '') or ''), 'shard': m.shard, 'lid': m.local_id, 't': m.create_time}
+        with self._lock:
+            key = (ref['o'], ref['chat'], str(ref['shard']), ref['lid'])
+            self._msgs[key] = m
+            self._msgs.move_to_end(key)
+            while len(self._msgs) > 6000:
+                self._msgs.popitem(last=False)
+        d = {k: getattr(m, k, None) for k in ('type', 'attr', 'sender', 'sender_wxid', 'content', 'local_id',
+                                              'create_time', 'sort_seq', 'quote_content', 'shard')}
+        d.update(ref=ref, url=m.get_url())
+        if m.type == 'file':
+            d['file_name'] = m.file_name()
+        if m.type == 'merge':
+            d.update(merge=m.get_messages(), merge_title=m.merge_title(), merge_items=m.merge_items)
+        return L.Tag('$m', d)
+
+    def _hook(self, x):
+        if hasattr(x, 'voice_note') and hasattr(x, 'local_id'):
+            return self._snapshot(x)
+        if isinstance(x, dict) and type(x).__name__ == 'WxResponse':
+            return L.Tag('$r', dict(x))
+        return None
+
+    def _message(self, tag, ref):
+        """主控说的是哪条消息。记得就直接用；不记得（重启过、太久了）就去聊天记录里找回来。"""
+        if tag != '$m':
+            raise L.LinkError('看不懂的内容 %s，两边版本可能对不上' % tag)
+        key = (ref['o'], ref['chat'], str(ref['shard']), ref['lid'])
+        with self._lock:
+            m = self._msgs.get(key)
+        if m is not None:
+            return m
+        for off in range(0, 3000, 300):
+            items = self.wx.GetRecentItems(ref['chat'], since_ts=(ref['t'] or 1) - 1, limit=300, offset=off)
+            for it in items or []:
+                if it.get('local_id') == ref['lid'] and str(it['_msg'].shard) == str(ref['shard']):
+                    return it['_msg']
+            if not items:
+                break
+        raise LookupError('这条消息找不到了')
+
+    # ------------------------------------------------------------ 动作
+    def do(self, app, name, args, kw, tmp):
+        kind, _, meth = str(name).partition('.')
+        if kind == 'ctl':
+            if meth == 'hello':
+                app.me = str(args[0] or '')
+                return True
+            return {'status': self.status, 'logs': read_logs, 'restart': self.restart}[meth](*args, **kw)
+        if self.wx is None:
+            raise RuntimeError('被控端上的微信还没准备好：' + self.why)
+        wx = self.wx
+        if app.me and wx.account.wxid and wx.account.wxid != app.me:
+            raise RuntimeError('被控端上登录的微信换了（现在是 %s），请重启机器人' % wx.account.label())
+        if kind == 'wx' and meth in {x for v in wxport.LIVE.values() for x in v} - NOT_CALLABLE:
+            if meth == 'AddListenChat':
+                return self._listen(app, *args)
+            if meth == 'GetAllSubWindow':
+                return [L.Tag('$c', self._chat(c)) for c in wx.GetAllSubWindow()]
+            if meth in WX_FILES:
+                return files_in(getattr(wx, meth)(*args, save_dir=tmp, **kw))
+            if meth in ('SendMsg', 'SendFiles', 'VoiceCall'):
+                self.last_out = time.time()
+            return getattr(wx, meth)(*args, **kw)
+        if kind == 'rd' and meth in set(wxport.READ) - NOT_CALLABLE:
+            return getattr(wx.reader, meth)(*args, **kw)
+        if kind == 'md' and meth in wxport.MEDIA:
+            return files_in(getattr(wx.reader.media(), meth)(*args, tmp))
+        if kind == 'msg' and (meth in MSG_PLAIN or meth in MSG_FILES):
+            m, args = args[0], args[1:]
+            if meth in MSG_FILES and MSG_FILES[meth]:
+                kw[MSG_FILES[meth]] = tmp
+            got = getattr(m, meth)(*args, **kw)
+            return files_in(got) if meth in MSG_FILES else got
+        raise LookupError('被控端不会做这个：%s' % name)
+
+    @staticmethod
+    def _chat(c):
+        wxid = str(getattr(c, '_wxid', '') or '')
+        return {'who': c.who, 'wxid': wxid, 'type': 'group' if wxid.endswith('@chatroom') else 'friend'}
+
+    def _listen(self, app, who):
+        """几个程序、或者同一个聊天的两个名字可以重复登记，微信那边只监听一次，来了消息分给登记过的。"""
+        with self._listen_lock:
+            hit = self.wx.listen.get(who)
+            if hit is None:
+                got = self.wx.AddListenChat(nickname=who, callback=self._on_message)
+                if not got:
+                    return got
+                hit = self.wx.listen.get(who)
+        chat = hit[0] if isinstance(hit, tuple) else hit
+        with app.lock:
+            app.subs.setdefault(str(chat._wxid), who)
+        return L.Tag('$c', dict(self._chat(chat), who=who))
+
+    def _on_message(self, m, chat):
+        self.last_in = time.time()
+        wxid = str(getattr(chat, '_wxid', '') or '')
+        for app in list(self.apps.values()):
+            who = app.subs.get(wxid)
+            if who is None:
+                continue
+            with app.lock:
+                app.seq += 1
+                app.events.append({'t': 'ev', 'seq': app.seq, 'who': who, 'm': m,
+                                   'chat': dict(self._chat(chat), who=who)})
+                while len(app.events) > MAX_EVENTS:
+                    app.events.popleft()
+            self._flush(app)
+
+    def _flush(self, app):
+        """攒着的消息按顺序发出去；对方确认过才删。"""
+        with app.sending:
+            with app.lock:
+                todo = [e for e in app.events if e['seq'] > app.sent]
+            for ev in todo:
+                if not self._send(app, ev):
+                    return
+                app.sent = ev['seq']
+
+    def restart(self):
+        log.info('主控让重启')
+
+        def later():
+            time.sleep(1)
+            self.exit_code = RESTART
+            w = self.wire
+            if w is not None:
+                with contextlib.suppress(Exception):
+                    w.ws.close()
+        threading.Thread(target=later, daemon=True).start()
+        return True
+
+    # ------------------------------------------------------------ 收发
+    def _send(self, app, obj):
+        w = self.wire
+        if w is None:
+            return False
+        try:
+            w.send(app.id, obj, self._hook)
+            return True
+        except (L.LinkError, TypeError, ValueError) as e:
+            if obj.get('t') == 'ret' and 'err' not in obj:
+                self._send(app, {'t': 'ret', 'id': obj['id'], 'err': {'type': 'LinkError', 'msg': str(e)}})
+            else:
+                log.warning('这一条传不了，跳过：%s', e)
+                return True
+        except Exception as e:
+            log.info('没发出去，重连后再发：%s', e)
+        return False
+
+    def _call(self, app, d):
+        """同一个编号只做一次：做着的等它做完，做完的把结果再发一遍。"""
+        cid = d['id']
+        with app.lock:
+            rec = app.calls.get(cid)
+            if rec is None:
+                rec = app.calls[cid] = {'state': 'run', 'ret': None, 'dir': os.path.join(app.folder, cid)}
+                while len(app.calls) > 3000:
+                    app.calls.popitem(last=False)
+            elif rec['state'] == 'done':
+                self._pool.submit(self._send, app, rec['ret'])
+                return
+            elif rec['state'] == 'run':
+                return
+            else:
+                return                             # 对方已经收到过
+        self._pool.submit(self._run, app, d, rec)
+
+    def _run(self, app, d, rec):
+        os.makedirs(rec['dir'], exist_ok=True)
+        ins = []
+
+        def take(*f):
+            p = app.inbox.take(*f)
+            ins.append(os.path.dirname(p))
+            return p
+        try:
+            args = L.decode(d.get('args') or [], take, self._message)
+            kw = L.decode(d.get('kw') or {}, take, self._message)
+            ret = {'t': 'ret', 'id': d['id'], 'ok': self.do(app, d['name'], args, kw, rec['dir'])}
+        except L.Incomplete as e:                  # 文件只到了半截：忘掉这次，等它用同一个编号再传
+            with app.lock:
+                app.calls.pop(d['id'], None)
+            self._send(app, {'t': 'ret', 'id': d['id'], 'err': {'type': 'Incomplete', 'msg': str(e)}})
+            return
+        except Exception as e:
+            log.warning('%s 没做成：%s: %s', d.get('name'), type(e).__name__, e)
+            ret = {'t': 'ret', 'id': d['id'], 'err': {'type': type(e).__name__, 'msg': str(e) or type(e).__name__}}
+        app.done_in += [(time.time(), p) for p in ins]        # 微信可能还在读这个文件，过一小时再删
+        with app.lock:
+            rec['ret'], rec['state'] = ret, 'done'
+        self._send(app, ret)
+
+    def _frame(self, frame):
+        aid, kind, body = L.split(frame)
+        app = self.apps.get(aid)
+        if app is None:
+            app = self.apps[aid] = App(aid, self.folder)
+        app.seen = time.time()
+        if kind == b'F':
+            app.inbox.chunk(body)
+            return
+        w = self.wire
+        d = json.loads(bytes(body))
+        if d['t'] == 'call':
+            self._call(app, d)
+        elif d['t'] == 'hello':
+            with app.lock:
+                known, app.known = app.known, True
+                last = d.get('last') or 0 if known and d.get('run') == self.run_id else 0
+                while app.events and app.events[0]['seq'] <= last:
+                    app.events.popleft()
+                app.sent = last
+                app.me = str(d.get('me') or '')
+
+            def hi():                              # 先打招呼，再补发攒着的消息
+                with contextlib.suppress(Exception):
+                    w.send(app.id, {'t': 'hi', 'run': self.run_id, 'known': known, 'status': self.status()})
+                    self._flush(app)
+            threading.Thread(target=hi, daemon=True).start()
+        elif d['t'] == 'ack':
+            with app.lock:
+                while app.events and app.events[0]['seq'] <= d['seq']:
+                    app.events.popleft()
+        elif d['t'] == 'got':
+            with app.lock:
+                rec = app.calls.get(d['id'])
+                if rec is not None:
+                    rec['state'], rec['ret'] = 'gone', None
+            if rec is not None:
+                shutil.rmtree(rec['dir'], ignore_errors=True)
+
+    def _tidy(self):
+        """每 20 秒报一次状态；丢掉早就不在的程序。"""
+        while self.exit_code is None:
+            time.sleep(REPORT)
+            self.report()
+            for aid, app in list(self.apps.items()):
+                while app.done_in and app.done_in[0][0] < time.time() - 3600:
+                    shutil.rmtree(app.done_in.pop(0)[1], ignore_errors=True)
+                if self.wire is not None and time.time() - max(app.seen, self.up_at) > KEEP_APP and not any(
+                        r['state'] == 'run' for r in list(app.calls.values())):
+                    del self.apps[aid]
+                    shutil.rmtree(app.folder, ignore_errors=True)
+
+    def run(self, urls, token):
+        """连主控，断了就重连，直到要退出。返回退出码。"""
+        from websockets.sync.client import connect
+        threading.Thread(target=self.keep_wechat, name='wechat', daemon=True).start()
+        threading.Thread(target=self._tidy, name='tidy', daemon=True).start()
+        i, shown, wait = 0, '', 1
+        while self.exit_code is None:
+            url = urls[i % len(urls)]
+            i += 1
+            try:
+                with connect(url, max_size=L.MAX_FRAME, open_timeout=8, ping_interval=20, ping_timeout=20,
+                             proxy=None) as ws:
+                    L.greet(ws, token, 'client', self.name, ver=version())
+                    self.up_at = time.time()
+                    self.wire, self.hub, shown, wait = L.Wire(ws), url, '', 1
+                    i -= 1                         # 连得上的这个地址，下次先试它
+                    log.info('已连上主控：%s', url)
+                    self.report()
+                    for frame in ws:
+                        self._frame(frame)
+                log.warning('和主控的连接断了，重连中')
+            except Exception as e:
+                why = str(e) or type(e).__name__
+                if why != shown:
+                    shown = why
+                    log.warning('没连上主控（%s）：%s', url, why)
+            finally:
+                self.wire = None
+                for app in list(self.apps.values()):
+                    app.inbox.drop()
+            if self.exit_code is None:
+                time.sleep(wait if i % len(urls) == 0 else 0.5)
+                wait = min(wait * 2, 15)
+        return self.exit_code
+
+
+def log_dir():
+    d = os.path.join(HERE, 'logs')
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def read_logs(lines=300):
+    """今天的日志最后几行。"""
+    p = os.path.join(log_dir(), 'client.log')
+    try:
+        with open(p, encoding='utf-8', errors='replace') as f:
+            return ''.join(collections.deque(f, maxlen=max(1, min(int(lines), 3000))))
+    except OSError:
+        return ''
+
+
+def setup_logging():
+    fmt = logging.Formatter('%(asctime)s [%(name)s] %(levelname)s %(message)s')
+    h = logging.handlers.TimedRotatingFileHandler(os.path.join(log_dir(), 'client.log'), when='midnight',
+                                                  backupCount=14, encoding='utf-8')
+    con = logging.StreamHandler()
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for x in (h, con):
+        x.setFormatter(fmt)
+        root.addHandler(x)
+    logging.getLogger('websockets').setLevel(logging.WARNING)
+
+
+def load_config():
+    """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢。"""
+    with open(os.path.join(HERE, 'config.json'), encoding='utf-8-sig') as f:
+        return json.load(f)
+
+
+def main():
+    cfg = load_config()
+    setup_logging()
+    log.info('被控端 %s 启动', version())
+    urls, token = L.read_code(cfg.get('code'))
+    if cfg.get('rhythm'):
+        os.environ.setdefault('WECHATAUTO_RHYTHM', str(cfg['rhythm']))
+
+    if os.name == 'nt':                            # 电脑睡着了就收不到消息（屏幕可以关）
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
+
+    def open_wechat():
+        import wxbot
+        return wxbot.create_wechat(str(cfg.get('account') or ''))
+    a = Agent(str(cfg.get('name') or os.environ.get('COMPUTERNAME') or '被控端'),
+              os.path.join(HERE, 'temp'), open_wechat)
+    try:
+        code = a.run(urls, token)
+    except KeyboardInterrupt:
+        code = 0
+    logging.shutdown()
+    os._exit(code or 0)                            # 微信监听的线程不等
+
+
+if __name__ == '__main__':
+    main()

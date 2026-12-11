@@ -1,0 +1,291 @@
+# -*- coding: utf-8 -*-
+"""
+主控和被控端之间怎么说话（两边共用，2026-12-11）。
+
+    机器人 / 配置页（app） ──► 主控上的 hub ◄── 被控端（client，主动连过来，家里不用开端口转发）
+
+* 连接是 WebSocket。双方先用「连接码」里的口令互相验明身份（口令本身不在网上传）。
+* 一帧 = 16 字节 app 编号 + 1 字节种类 + 内容：J = 一条 json，F = 一块文件，H = hub 自己的通知。
+  hub 只看 app 编号转发，不看内容。
+* 调用按编号去重：连接断了重连后会把没等到结果的调用再问一遍，被控端做过的不会再做一次（不会重复发消息）。
+* 收到的微信消息带序号，主控确认过才从被控端删掉，断线期间的会补上。
+"""
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import os
+import queue
+import re
+import secrets
+import shutil
+import threading
+
+logging.getLogger('websockets').setLevel(logging.WARNING)      # 每次连上断开都记一行，太吵
+
+PROTO = 1
+ZERO = bytes(16)                       # 不属于任何 app：被控端报自己的状态
+CHUNK = 256 * 1024
+MAX_FILE = 500 * 1024 * 1024
+MAX_FRAME = 96 * 1024 * 1024           # 一次翻几千条聊天记录的 json 可能有十几 MB
+
+
+class LinkError(RuntimeError):
+    """连接上的问题（没连上、等不到回应、口令不对）。"""
+
+
+class Incomplete(LinkError):
+    """传文件时换了连接，只收到半截：重新传一次就好。"""
+
+
+# ---------------------------------------------------------------- 连接码
+def new_token():
+    return secrets.token_urlsafe(24)
+
+
+def make_code(urls, token):
+    """给用户复制粘贴的一串：主控的地址（可以好几个，挨个试）+ 口令。"""
+    raw = json.dumps({'u': list(urls), 't': token}, separators=(',', ':')).encode()
+    return 'wxm1-' + base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+
+def read_code(code):
+    s = re.sub(r'\s+', '', str(code or ''))
+    if not s.startswith('wxm1-'):
+        raise ValueError('连接码不对：应该是 wxm1- 开头的一长串，回主控的配置页重新复制')
+    s = s[5:]
+    try:
+        d = json.loads(base64.urlsafe_b64decode(s + '=' * (-len(s) % 4)))
+        urls, token = [str(u) for u in d['u']], str(d['t'])
+    except Exception:
+        raise ValueError('连接码不完整，回主控的配置页重新复制一遍')
+    if not urls or len(token) < 16 or not all(re.match(r'wss?://', u) for u in urls):
+        raise ValueError('连接码不完整，回主控的配置页重新复制一遍')
+    return urls, token
+
+
+# ---------------------------------------------------------------- 验明身份
+def _mac(token, *parts):
+    return hmac.new(token.encode(), '\n'.join(str(p) for p in parts).encode(), hashlib.sha256).hexdigest()
+
+
+def greet(ws, token, role, name='', app='', ver=''):
+    """连过去的一方（被控端、app）。不对抛 LinkError。"""
+    first = json.loads(ws.recv(timeout=15))
+    mine = secrets.token_hex(16)
+    me = {'proto': PROTO, 'role': role, 'name': name, 'app': app, 'ver': ver, 'nonce': mine}
+    me['mac'] = _mac(token, 'in', PROTO, role, name, app, first['nonce'], mine)
+    ws.send(json.dumps(me))
+    back = json.loads(ws.recv(timeout=15))
+    if not back.get('ok'):
+        raise LinkError(back.get('why') or '主控不让连')
+    if not hmac.compare_digest(str(back.get('mac')), _mac(token, 'out', first['nonce'], mine)):
+        raise LinkError('对方不是真的主控（口令对不上），已断开')
+    return back
+
+
+def welcome(ws, token):
+    """hub 这一方。认不出来就告诉对方原因，返回 None。"""
+    nonce = secrets.token_hex(16)
+    ws.send(json.dumps({'proto': PROTO, 'nonce': nonce}))
+    try:
+        d = json.loads(ws.recv(timeout=15))
+        assert isinstance(d, dict)
+    except Exception:
+        return None
+    good = _mac(token, 'in', d.get('proto'), d.get('role'), d.get('name'), d.get('app'), nonce, d.get('nonce'))
+    if not token or not hmac.compare_digest(str(d.get('mac')), good):
+        ws.send(json.dumps({'ok': False, 'why': '口令不对，用主控配置页上最新的连接码'}))
+        return None
+    if d.get('proto') != PROTO:
+        ws.send(json.dumps({'ok': False, 'why': '两边的版本对不上，把旧的那边更新一下'}))
+        return None
+    ws.send(json.dumps({'ok': True, 'mac': _mac(token, 'out', nonce, d['nonce'])}))
+    return d
+
+
+# ---------------------------------------------------------------- 东西怎么写成 json
+class File(str):
+    """要跟着一起传过去的文件（本机路径）。"""
+
+
+class Tag:
+    """特殊的对象（消息、聊天、发送结果）：写成 {标记: 内容}，对面的 decode hook 按标记还原。"""
+
+    def __init__(self, tag, value):
+        self.tag, self.value = tag, value
+
+
+def encode(x, files, hook=None):
+    """files：碰到的 File 放进来 [(编号, 路径, 大小)]；hook：特殊的对象交给它，返回 Tag，不认识返回 None。"""
+    if isinstance(x, Tag):
+        return {x.tag: encode(x.value, files, hook)}
+    if isinstance(x, File):
+        path = str(x)
+        size = os.path.getsize(path)
+        if size > MAX_FILE:
+            raise LinkError('文件太大，传不了：%s（%d MB）' % (os.path.basename(path), size >> 20))
+        fid = secrets.token_bytes(16)
+        files.append((fid, path, size))
+        return {'$f': [fid.hex(), os.path.basename(path), size]}
+    if x is None or isinstance(x, (bool, int, float, str)):
+        return x
+    if isinstance(x, (bytes, bytearray, memoryview)):
+        return {'$b': base64.b64encode(bytes(x)).decode()}
+    if hook is not None:
+        y = hook(x)
+        if y is not None:
+            return encode(y, files, hook)
+    if isinstance(x, dict):
+        if all(isinstance(k, str) and not k.startswith('$') for k in x):
+            return {k: encode(v, files, hook) for k, v in x.items()}
+        return {'$d': [[encode(k, files, hook), encode(v, files, hook)] for k, v in x.items()]}
+    if isinstance(x, tuple):
+        return {'$t': [encode(v, files, hook) for v in x]}
+    if isinstance(x, (set, frozenset)):
+        return {'$s': [encode(v, files, hook) for v in x]}
+    if isinstance(x, list):
+        return [encode(v, files, hook) for v in x]
+    return str(x)
+
+
+def decode(x, take_file=None, hook=None):
+    """take_file(编号, 名字, 大小) → 本机路径；hook('$m' 这类标记, 内容) → 对象。"""
+    if isinstance(x, list):
+        return [decode(v, take_file, hook) for v in x]
+    if not isinstance(x, dict):
+        return x
+    if len(x) == 1:
+        k, v = next(iter(x.items()))
+        if k == '$b':
+            return base64.b64decode(v)
+        if k == '$t':
+            return tuple(decode(i, take_file, hook) for i in v)
+        if k == '$s':
+            return {decode(i, take_file, hook) for i in v}
+        if k == '$d':
+            return {decode(a, take_file, hook): decode(b, take_file, hook) for a, b in v}
+        if k == '$f':
+            return take_file(*v)
+        if k.startswith('$'):
+            return hook(k, decode(v, take_file, hook))
+    return {k: decode(v, take_file, hook) for k, v in x.items()}
+
+
+# ---------------------------------------------------------------- 收发
+class Inbox:
+    """对方传来的文件先放这里：<folder>/<编号>/<原来的名字>。"""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self._open = {}
+        self._lock = threading.Lock()
+
+    def _part(self, fid):
+        return os.path.join(self.folder, fid + '.part')
+
+    def chunk(self, data):
+        fid = bytes(data[:16]).hex()
+        with self._lock:
+            f = self._open.get(fid)
+            if f is None:
+                os.makedirs(self.folder, exist_ok=True)
+                f = self._open[fid] = open(self._part(fid), 'wb')
+            f.write(data[16:])
+            if f.tell() > MAX_FILE + CHUNK:
+                raise LinkError('对方传来的文件太大')
+
+    def take(self, fid, name, size):
+        if not re.fullmatch(r'[0-9a-f]{32}', str(fid)):
+            raise LinkError('文件编号不对')
+        with self._lock:
+            f = self._open.pop(fid, None)
+        if f is not None:
+            f.close()
+        elif not size:
+            os.makedirs(self.folder, exist_ok=True)
+            open(self._part(fid), 'wb').close()
+        if not os.path.isfile(self._part(fid)) or os.path.getsize(self._part(fid)) != size:
+            raise Incomplete('文件没传完整：%s' % name)
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', str(name)).strip(' .')[-150:] or 'file'
+        d = os.path.join(self.folder, fid)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, name)
+        os.replace(self._part(fid), path)
+        return path
+
+    def drop(self):
+        """连接断了：传到一半的不要了（重连后会重新传）。"""
+        with self._lock:
+            fs, self._open = self._open, {}
+        for fid, f in fs.items():
+            f.close()
+            with contextlib.suppress(OSError):
+                os.remove(self._part(fid))
+
+
+class Wire:
+    """一条连接的发送端，可以几个线程同时用。"""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self._lock = threading.Lock()
+        self._later = None
+
+    def post(self, app, obj):
+        """收消息的线程用：排队发，不等。收的线程要是卡在发送上，两边可能互相等死。"""
+        if self._later is None:
+            self._later = queue.Queue()
+            threading.Thread(target=self._post_loop, name='wxlink-post', daemon=True).start()
+        self._later.put((app, obj))
+
+    def _post_loop(self):
+        while True:
+            try:
+                self.send(*self._later.get(timeout=60))
+            except queue.Empty:
+                if getattr(self.ws, 'close_code', None) is not None:
+                    return
+            except Exception:
+                return                         # 连接断了，重连后会重新对一遍
+
+    def raw(self, data):
+        with self._lock:
+            self.ws.send(data)
+
+    def send(self, app, obj, hook=None):
+        files = []
+        body = json.dumps(encode(obj, files, hook), ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'replace')
+        if len(body) > MAX_FRAME - 64:
+            raise LinkError('一次要传的内容太多（%d MB）' % (len(body) >> 20))
+        for fid, path, size in files:              # 文件先走，提到它的那条 json 后走
+            left = size
+            with open(path, 'rb') as f:
+                while left > 0:
+                    b = f.read(min(CHUNK, left))
+                    if not b:
+                        raise LinkError('文件传到一半变短了：%s' % os.path.basename(path))
+                    left -= len(b)
+                    self.raw(app + b'F' + fid + b)
+        self.raw(app + b'J' + body)
+
+
+def split(frame):
+    """一帧 → (app 编号, 种类, 内容)。"""
+    if not isinstance(frame, (bytes, bytearray)) or len(frame) < 17:
+        raise LinkError('收到看不懂的内容')
+    return bytes(frame[:16]), bytes(frame[16:17]), memoryview(frame)[17:]
+
+
+def put_into(path, folder, name=None):
+    """把收到的文件挪进调用方给的文件夹；同名的会盖掉（和直接在本机取附件时一样）。"""
+    if not folder:
+        return path
+    os.makedirs(folder, exist_ok=True)
+    dst = os.path.join(folder, name or os.path.basename(path))
+    shutil.move(path, dst)
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(path))
+    return dst

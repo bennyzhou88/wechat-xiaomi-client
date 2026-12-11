@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""
+微信接口（2026-12-11 收口）
+
+业务代码（bot.py、assistant/、配置页）要碰微信，只能用这里列出来的东西：
+  * LIVE      机器人手里的微信对象（wxbot.WeChat）：收发消息、监听、取附件、朋友圈……
+  * MESSAGE   收到的一条消息（wxbot.WxMessage）
+  * READ      只读地看微信里的东西（Reader）：联系人、群、聊天记录、自己的朋友圈。
+              机器人里是 wx.reader，配置页里由 wechat_accounts.open_people_db 打开
+  * MEDIA     从本机微信文件里取图片、语音（Reader.media()）
+
+微信不一定在这台电脑上：业务代码从 wxremote.open_wechat / open_reader 拿微信，可能是本机的，
+也可能是通过被控端操作的另一台电脑上的，用起来一样。
+
+怎么实现的（wechatauto、解密数据库、分片、SQL）只写在 ADAPTER_FILES 这几个文件里，它们也不许
+反过来导入业务代码：被控端（client/）在微信那台电脑上用的就是它们。
+tests/test_wxport.py 会翻代码检查，绕开接口的会直接报错。
+"""
+
+import collections
+import contextlib
+import os
+import shutil
+
+ADAPTER_FILES = ('wxport.py', 'wxlink.py', 'wxutil.py', 'wxbot.py', 'wechat_accounts.py', 'record_opener.py',
+                 'drivers/base.py')
+
+LIVE = {
+    '身份': ('nickname', 'account', 'reader'),
+    '监听': ('AddListenChat', 'GetListenChatType', 'GetAllSubWindow', 'listen'),
+    '发送': ('SendMsg', 'SendFiles', 'VoiceCall'),
+    '读消息': ('ResolveSession', 'GetNickname', 'GetGroupMembers', 'GetRecentItems', 'GetQuotedItem', 'GetHistoryText'),
+    '取附件': ('DownloadItemMedia', 'FetchImageOriginal', 'OpenMergeImages'),
+    '防撤回': ('StartRecallGuard', 'StopRecallGuard', 'GetRecalled'),
+    '朋友圈': ('GetMoments', 'GetNewMoments', 'GetMomentInteractions'),
+}
+
+MESSAGE = ('to_text', 'get_url', 'get_messages', 'shard', 'raw_content', 'msg_source', 'save_emoji', 'merge_items',
+           'merge_lines', 'merge_media', 'merge_missing', 'merge_title', 'download', 'file_name', 'local_file_path',
+           'video_thumbnail', 'voice_text', 'local_voice_text', 'voice_note', 'capture', 'tickle', 'select_option')
+
+READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get_nickname', 'nickname_map',
+        'search_contact', 'get_groups', 'get_group_members', 'get_messages', 'page', 'count_by_year', 'count_each',
+        'own_moments', 'media')
+
+MEDIA = ('image', 'voice')
+
+
+class Uncertain(RuntimeError):
+    """不知道发没发出去（微信在另一台电脑上，中途断了）。不能自动重发，免得对方收到两遍。"""
+
+
+def _int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+class Media:
+    """从本机微信的文件里取原件，放进调用方给的文件夹。"""
+
+    def __init__(self, db):
+        from wechatauto.media import MediaDownloader
+        self._m = MediaDownloader(db)
+
+    @classmethod
+    def wrap(cls, downloader):
+        self = cls.__new__(cls)
+        self._m = downloader
+        return self
+
+    def image(self, chat, shard, local_id, folder):
+        """一张图片（大图优先）；没有返回 None。"""
+        for kw in ({'tier': 'full'}, {}):
+            try:
+                p = self._m.download_image(chat, local_id, save_dir=folder, shard=shard, **kw)
+            except Exception:
+                p = None
+            if p:
+                # 只给（用完会删）folder 里的；别处的可能是微信自己的缓存，复制一份
+                if os.path.dirname(os.path.abspath(p)) != os.path.abspath(folder):
+                    q = os.path.join(folder, 'copy_' + os.path.basename(p))
+                    shutil.copyfile(p, q)
+                    p = q
+                return p
+        return None
+
+    def voice(self, chat, shard, local_id, folder):
+        """一条语音，转成 wav；没有返回 None。"""
+        p = self._m.download_voice(chat, local_id, save_dir=folder, shard=shard, to_wav=True)
+        if p and p.endswith('.wav'):
+            with contextlib.suppress(OSError):
+                os.remove(p[:-4] + '.silk')
+        return p
+
+
+class Reader:
+    """只读地看一个微信号：不动界面，不写数据库。"""
+
+    def __init__(self, db):
+        self._db = db
+
+    # ------------------------------------------------------------ 我是谁、有哪些人
+    @property
+    def self_wxid(self):
+        return str(getattr(self._db, 'self_wxid', '') or getattr(self._db, 'wxid', '') or '')
+
+    def get_self_info(self):
+        return self._db.get_self_info()
+
+    def get_sessions(self, limit=200):
+        """最近的会话，新的在前：[{username, last_time…}]。"""
+        return self._db.get_sessions(limit=limit)
+
+    def list_message_chats(self):
+        """有聊天记录的聊天：[{username, name, message_count}]。"""
+        return self._db.list_message_chats()
+
+    def get_nickname(self, username):
+        return self._db.get_nickname(username)
+
+    def nickname_map(self):
+        """{username: 名字}，备注优先。"""
+        return self._db.nickname_map()
+
+    def search_contact(self, keyword):
+        return self._db.search_contact(keyword)
+
+    def get_groups(self):
+        return self._db.get_groups()
+
+    def get_group_members(self, username):
+        return self._db.get_group_members(username)
+
+    # ------------------------------------------------------------ 聊天记录
+    def get_messages(self, user, limit=20, offset=0):
+        """最新的 limit 条（从新到旧），offset 往前跳过几条。"""
+        if offset:
+            return self._db.get_messages(user, limit=limit, offset=offset)
+        return self._db.get_messages(user, limit=limit)
+
+    def page(self, user, before, limit):
+        """sort_seq <= before 的最新 limit 行（从新到旧）；before 为 0 = 从最新的开始。
+        用 sort_seq 往前翻，不用 offset（几十万条的聊天会越翻越慢）。语音行带 voice（微信转好的文字）。"""
+        db = self._db
+        ext, params = ('WHERE sort_seq <= ?', (before,)) if before else ('', ())
+        got = db._run_msg_query(user, lambda tb: (
+            db._shard_rows(tb, ext, params, order_ext=db._MSG_ORDER_DESC, per_shard_limit=limit), db._shard_maps(tb)))
+        if not got:
+            return []
+        rows, maps = got
+        rows.sort(key=lambda r: r['sort_seq'], reverse=True)
+        out = []
+        for r in rows[:limit]:
+            d = db._msg_row_to_dict(r, maps)
+            if d['type'] == '语音':
+                try:
+                    import wxbot
+                    d['voice'] = wxbot.voice_transcript(r['packed_info_data'])
+                except Exception:
+                    pass
+            out.append(d)
+        return out
+
+    def count_by_year(self, chats, users, since=0, until=0):
+        """这些聊天里 users 说了多少条文字 → {年: 条数}（按时间段过滤）。"""
+        db = self._db
+        out = collections.Counter()
+        for u in chats:
+            def query(tables):
+                got = collections.Counter()
+                maps = db._shard_maps(tables)
+                for conn, table in tables:
+                    who = maps.get(db._shard_label(conn)) or {}
+                    for y, sid, n in conn.execute(
+                            "SELECT strftime('%%Y', create_time, 'unixepoch', 'localtime'), real_sender_id, count(*) FROM %s "
+                            "WHERE (local_type & 4294967295) = 1 AND create_time >= ? AND create_time < ? GROUP BY 1, 2" % table,
+                            (_int(since), _int(until) or 1 << 40)):
+                        if who.get(sid) in users:
+                            got[y] += n
+                return got
+            out.update(db._run_msg_query(u, query) or {})
+        return dict(sorted(out.items()))
+
+    def count_each(self, chats, users, since=0, until=0):
+        """每个聊天里 users 说了多少条文字 → {聊天: 条数}。
+        数据库只打开一次：开一次要 0.25 秒，微信正好来新消息时还要重新解密，几十个群各开一次要等一分钟。"""
+        db = self._db
+        conns, out = [], {}
+        try:
+            for rel in db._message_dbs():
+                conns.append(db._open(rel))
+            ids = {}                           # 连接 → users 在这个分片里的编号
+            for c in conns:
+                ids[id(c)] = [rid for rid, u in db._name2id_map(c).items() if u in users]
+            for chat in chats:
+                n = 0
+                for c, table in db._find_msg_tables(chat, conns):
+                    who = ids[id(c)]
+                    if who:
+                        n += c.execute('SELECT count(*) FROM %s WHERE (local_type & 4294967295) = 1 AND create_time >= ? '
+                                       'AND create_time < ? AND real_sender_id IN (%s)' % (table, ','.join('?' * len(who))),
+                                       (_int(since), _int(until) or 1 << 40, *who)).fetchone()[0]
+                out[chat] = n
+        finally:
+            for c in conns:
+                c.close()
+        return out
+
+    # ------------------------------------------------------------ 朋友圈、附件
+    def own_moments(self, me):
+        """电脑微信里存着的、自己发的朋友圈：[(编号, 原始 xml)]。"""
+        from wechatauto.moment import MomentDB
+        conn = MomentDB(self._db)._open_sns()
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute('SELECT tid, content FROM SnsTimeLine WHERE user_name=?', (me,)).fetchall()
+        finally:
+            with contextlib.suppress(Exception):
+                conn.close()
+        return [(tid, x.decode('utf-8', 'replace') if isinstance(x, bytes) else str(x or '')) for tid, x in rows]
+
+    def media(self):
+        return Media(self._db)

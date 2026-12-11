@@ -1,0 +1,8 @@
+# 操作微信（guia：坐标 + OCR 发送）
+wechatauto-replica[guia]>=1.3.0.3
+# 和主控的连接
+websockets>=15,<18
+psutil
+requests
+# 界面锁、防止两个程序管同一个微信号（Windows 命名互斥量）
+pywin32

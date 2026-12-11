@@ -1,0 +1,92 @@
+# -*- coding: utf-8 -*-
+"""被控端的启动和守护：第一次问连接码、装依赖，然后一直看着 agent.py，退了就再拉起来。"""
+import ctypes
+import filecmp
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (HERE, os.path.dirname(HERE)):
+    if os.path.exists(os.path.join(_p, 'wxlink.py')):
+        sys.path.insert(0, _p)
+        break
+REQ = os.path.join(HERE, 'requirements.txt')
+STAMP = os.path.join(HERE, 'requirements.installed.txt')
+CONFIG = os.path.join(HERE, 'config.json')
+MIRRORS = ['--index-url', 'https://mirrors.aliyun.com/pypi/simple/',
+           '--extra-index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple',
+           '--trusted-host', 'mirrors.aliyun.com', '--trusted-host', 'pypi.tuna.tsinghua.edu.cn']
+RESTART = 75
+
+
+def deps():
+    if os.path.exists(STAMP) and filecmp.cmp(REQ, STAMP, shallow=False):
+        return True
+    print('正在安装/更新依赖，第一次可能要几分钟……', flush=True)
+    if subprocess.call([sys.executable, '-m', 'pip', 'install', '-r', REQ] + MIRRORS, cwd=HERE):
+        print('\n依赖安装失败。检查网络后重新双击「启动.bat」；不要用管理员身份运行。', flush=True)
+        return False
+    shutil.copyfile(REQ, STAMP)
+    return True
+
+
+def setup():
+    """没有能用的连接码就问一次。"""
+    import wxlink
+    cfg = {}
+    if os.path.exists(CONFIG):
+        with open(CONFIG, encoding='utf-8-sig') as f:
+            cfg = json.load(f)
+    while True:
+        try:
+            wxlink.read_code(cfg.get('code'))
+            break
+        except ValueError as e:
+            if cfg.get('code'):
+                print(e, flush=True)
+        print('\n到主控的配置页「系统 → 被控端」点「复制连接码」，粘贴到这里（右键就是粘贴），按回车：', flush=True)
+        cfg['code'] = input('> ').strip()
+        if 'name' not in cfg:
+            default = os.environ.get('COMPUTERNAME', '被控端')
+            print('\n给这台电脑起个名字，直接按回车就叫「%s」：' % default, flush=True)
+            cfg['name'] = input('> ').strip() or default
+    tmp = CONFIG + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+def main():
+    if os.name == 'nt':
+        ctypes.windll.kernel32.SetConsoleTitleW('微信小秘 · 被控端')
+    os.chdir(HERE)
+    if not deps():
+        return 1
+    if '--code' in sys.argv:                       # 换主控、换了口令：重新填连接码
+        os.path.exists(CONFIG) and os.replace(CONFIG, CONFIG + '.bak')
+    setup()
+    print('\n被控端在运行，这个窗口不要关（可以最小化）。', flush=True)
+    quick = 0
+    while True:
+        begin = time.time()
+        code = subprocess.call([sys.executable, os.path.join(HERE, 'agent.py')], cwd=HERE)
+        if code == 0:
+            return 0
+        if code == RESTART:
+            print('正在重启……', flush=True)
+            continue
+        quick = quick + 1 if time.time() - begin < 30 else 0
+        wait = min(10 * (quick + 1), 120)
+        print('被控端意外退出（%s），%d 秒后再开。出错信息在 logs 文件夹里。' % (code, wait), flush=True)
+        time.sleep(wait)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(0)

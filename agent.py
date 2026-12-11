@@ -502,6 +502,17 @@ def read_logs(lines=300):
         return ''
 
 
+_handlers = []
+
+
+def keep_logging():
+    """wechatauto 一导入就把总日志的输出全清掉换成它自己的，文件日志从此断了：换回来。"""
+    root = logging.getLogger()
+    if _handlers and root.handlers != _handlers:
+        root.handlers[:] = _handlers
+        root.setLevel(logging.INFO)
+
+
 def setup_logging():
     fmt = logging.Formatter('%(asctime)s [%(name)s] %(levelname)s %(message)s')
     h = logging.handlers.TimedRotatingFileHandler(os.path.join(log_dir(), 'client.log'), when='midnight',
@@ -512,6 +523,7 @@ def setup_logging():
     for x in (h, con):
         x.setFormatter(fmt)
         root.addHandler(x)
+    _handlers[:] = [h, con]
     logging.getLogger('websockets').setLevel(logging.WARNING)
 
 
@@ -536,6 +548,7 @@ def main():
 
     def open_wechat():
         import wxbot
+        keep_logging()
         return wxbot.create_wechat(str(cfg.get('account') or ''))
     host = cbhost.Host(os.path.join(HERE, 'work'), cfg.get('codebuddy'), cfg.get('workbuddy_home'), cfg.get('allow_tools'))
     a = Agent(str(cfg.get('name') or os.environ.get('COMPUTERNAME') or '被控端'),

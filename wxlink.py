@@ -87,7 +87,7 @@ def greet(ws, token, role, name='', app='', ver=''):
 
 
 def welcome(ws, token):
-    """hub 这一方。认不出来就告诉对方原因，返回 None。"""
+    """hub 这一方。认不出来就告诉对方原因，返回 None。token 也可以是 token(对方报的身份) → 口令（各有各的口令时）。"""
     nonce = secrets.token_hex(16)
     ws.send(json.dumps({'proto': PROTO, 'nonce': nonce}))
     try:
@@ -95,6 +95,8 @@ def welcome(ws, token):
         assert isinstance(d, dict)
     except Exception:
         return None
+    if callable(token):
+        token = token(d) or ''
     good = _mac(token, 'in', d.get('proto'), d.get('role'), d.get('name'), d.get('app'), nonce, d.get('nonce'))
     if not token or not hmac.compare_digest(str(d.get('mac')), good):
         ws.send(json.dumps({'ok': False, 'why': '口令不对，用主控配置页上最新的连接码'}))

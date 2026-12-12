@@ -2187,6 +2187,27 @@ class WeChat(_BaseWeChat):
             items.append(self._item_of(m, is_group))
         return items
 
+    def MyRecallSince(self, who, since_ts=0, limit=15):
+        """这个聊天最近有没有「你撤回了一条消息」（本号自己撤回的，不管撤的是谁发的）发生在 since_ts 之后。纯读库。
+        微信撤回是把原来那行改成系统消息、不是新增一行，监听收不到，所以要主动查（2026-12-12 实机：撤回在日志里看不到）。"""
+        uname = self._as_session_username(who)
+        if not uname:
+            return False
+        try:
+            rows = self._db.get_messages(uname, limit=max(1, _as_int(limit, 15))) or []
+        except Exception as e:
+            wxlog.debug("查撤回失败 (%s): %s" % (who, e))
+            return False
+        for row in rows:
+            if (row.get("type") or "") not in ("系统消息", "撤回消息"):
+                continue
+            if _as_int(row.get("create_time")) <= _as_int(since_ts):
+                continue
+            text = _strip_tags(_to_text(_decode_cell(row.get("content")))).strip()
+            if text.startswith("你撤回了一条消息"):
+                return True
+        return False
+
     @staticmethod
     def _item_of(m, is_group):
         text = (m.content or "").strip()

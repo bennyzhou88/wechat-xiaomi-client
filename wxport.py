@@ -29,7 +29,7 @@ LIVE = {
     '身份': ('nickname', 'account', 'reader'),
     '监听': ('AddListenChat', 'GetListenChatType', 'GetAllSubWindow', 'listen'),
     '发送': ('SendMsg', 'SendFiles', 'VoiceCall'),
-    '读消息': ('ResolveSession', 'GetNickname', 'GetGroupMembers', 'GetRecentItems', 'GetQuotedItem', 'GetHistoryText'),
+    '读消息': ('ResolveSession', 'GetNickname', 'GetGroupMembers', 'GetRecentItems', 'GetQuotedItem', 'GetHistoryText', 'MyRecallSince'),
     '取附件': ('DownloadItemMedia', 'FetchImageOriginal', 'OpenMergeImages'),
     '防撤回': ('StartRecallGuard', 'StopRecallGuard', 'GetRecalled'),
     '朋友圈': ('GetMoments', 'GetNewMoments', 'GetMomentInteractions'),

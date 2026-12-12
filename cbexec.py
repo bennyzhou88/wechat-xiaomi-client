@@ -277,22 +277,64 @@ def sync_skills(task_dir, names, home):
     return done
 
 
+# ---------------------------------------------------------------- 主控带来的专家（配置页「内置专家」里写的）
+KIT_TEXT = ('.md', '.txt', '.json', '.csv')
+
+
+def unpack_kit(kit, root):
+    """把主控写的专家（设定 + 他的技能原文）放成 CodeBuddy 认的插件文件夹 root/<英文名>/，返回和 list_experts 一样的一项。
+    kit：{'agent', 'name', 'about', 'prompt', 'skills': {技能名: {相对路径: 文字}}}。只收文字；内容没变不重写（常开的进程靠改动时间认变没变）。"""
+    agent = str(kit.get('agent') or '')
+    if not re.fullmatch(r'\w[\w-]{0,59}', agent):
+        raise ValueError('专家的编号不对：%s' % agent[:40])
+    d = os.path.join(root, agent)
+
+    def line(v):
+        return json.dumps(' '.join(str(v or '').split())[:300], ensure_ascii=False)
+    want = {'.codebuddy-plugin/plugin.json': json.dumps({'name': 'wb-' + agent.lower(), 'version': '1.0.0', 'description': 'WeChat assistant expert'}),
+            'agents/%s.md' % agent: '---\nname: %s\ndescription: %s\n---\n%s\n' % (agent, line(kit.get('about') or kit.get('name')), str(kit.get('prompt') or '').strip())}
+    for name, files in (kit.get('skills') or {}).items():
+        for rel, text in files.items():
+            rel = safe_rel('%s/%s' % (name, rel))
+            if not rel.lower().endswith(KIT_TEXT):
+                raise ValueError('技能里只能有文字文件：%s' % rel[:60])
+            want['skills/' + rel] = str(text).replace('\r\n', '\n')
+    for base, _dirs, files in os.walk(os.path.join(d, 'skills')):         # 去掉的资料删掉
+        for f in files:
+            p = os.path.join(base, f)
+            if os.path.relpath(p, d).replace('\\', '/') not in want:
+                os.remove(p)
+                md = os.path.join(d, 'skills', os.path.relpath(p, os.path.join(d, 'skills')).split(os.sep)[0], 'SKILL.md')
+                if os.path.isfile(md):
+                    os.utime(md)
+    for rel, text in want.items():
+        if write_if_changed(os.path.join(d, *rel.split('/')), text) is None:
+            raise OSError('写不了专家文件：%s' % rel)
+    return {'agent': agent, 'name': str(kit.get('name') or agent), 'path': d, 'type': 'agent', 'usable': True}
+
+
 # ---------------------------------------------------------------- 一件活怎么写成命令
 def slim_tools(tools, job, expert=None):
-    """只给它用得上的工具（--tools）：CodeBuddy 自带几十个工具的说明每次都要带上，约 2.5 万 token，
-    只留读写找文件约 1.2 万（2026-12-11 开发机实测），反正别的工具也没放行。
-    勾了插件、技能的，或者专家团（要派给别的专家）照旧全带，免得用不了。"""
-    if not job.get('slim') or job.get('mcp') or job.get('skills') or (expert or {}).get('type') == 'team':
+    """只给它用得上的工具（--tools）：CodeBuddy 自带七十来个工具的说明每次都要带上。2026-12-13 实测一次请求：
+    全带约 2.1 万 token，只留读写、看图约 6 千；加技能、插件用得着的那几个也就多几百，照样能用。
+    能读文件的都带上 ViewImage：Read 看不了图片，少了它会瞎猜图上写什么（实测）。专家团要派给别的专家，照旧全带。"""
+    if not job.get('slim') or (expert or {}).get('type') == 'team':
         return []
     names = [re.sub(r'\(.*', '', t).strip() for t in tools]
     if not names or not all(re.fullmatch(r'[A-Za-z]+', n) for n in names):
         return []
+    if 'Read' in names:
+        names.append('ViewImage')
+    if job.get('skills') or os.path.isdir(os.path.join((expert or {}).get('path') or '', 'skills') if (expert or {}).get('path') else ''):
+        names.append('Skill')
+    if job.get('mcp'):
+        names += ['ToolSearch', 'DeferExecuteTool']
     return ['--tools', ','.join(dict.fromkeys(names))]
 
 
 def build_args(exe, job, expert=None, mcp_file=None, skip=False):
     """job：{'session' 对话号, 'resume' 是不是续上, 'model', 'effort', 'tools' 放行的工具, 'mcp' 放行的插件,
-    'skills', 'slim'}，缺了当没有。expert：list_experts() 里的一项，给了就让这个专家来做。
+    'skills', 'slim', 'kit' 主控自己写的专家}，缺了当没有。expert：list_experts() 里的一项，给了就让这个专家来做。
     接着同一段对话做：第一次 --session-id 新建，之后 --resume 续上，要在同一个目录里跑。
     skip：跳过所有确认，只有本机模式、用户自己打开过才会是 True。"""
     args = [exe, '-p']

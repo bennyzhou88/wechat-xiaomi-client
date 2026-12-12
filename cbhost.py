@@ -171,7 +171,9 @@ class Host:
             raise RuntimeError(MISSING)
         return exe
 
-    def _expert(self, agent):
+    def _expert(self, agent, kit=None):
+        if kit:                                    # 主控自己写的专家，跟着活一起带过来
+            return cbexec.unpack_kit(kit, os.path.join(self.folder, '.kit'))
         if not agent:
             return None
         e = next((x for x in cbexec.list_experts(self.home) if x['agent'] == agent and x['usable']), None)
@@ -201,11 +203,12 @@ class Host:
 
     def run(self, key, job, prompt, timeout, stall=0, keep=True, talk=False, say=None):
         """做一件活。返回 {'code','text','err', 'end': ''|'stalled'|'timeout', 'files': [(相对路径, 改动时间, 文件)]}。"""
-        exe, expert, job = self._need_exe(), self._expert(job.get('agent')), self._clean(job)
+        kit = job.get('kit') if isinstance(job.get('kit'), dict) else None
+        exe, expert, job = self._need_exe(), self._expert(job.get('agent'), kit), self._clean(job)
         d = self._dir(key)
         with self._busy(key):
-            mcp_dir = os.path.join(self.folder, '.mcp')
-            cbexec.sync_skills(d, job['skills'], self.home)
+            mcp_dir = os.path.join(self.folder, '.mcp', *([expert['agent']] if kit else []))      # 每位自己的专家插件不一样，各放各的
+            cbexec.sync_skills(d, job['skills'], expert['path'] if kit else self.home)
             args = cbexec.build_args(exe, job, expert, cbexec.mcp_config_file(job['mcp'], self.home, mcp_dir))
             before = cbexec.scan(d)
             on_text = (lambda t: say(self._theirs(t, d))) if talk and say else None

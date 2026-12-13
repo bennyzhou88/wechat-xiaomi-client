@@ -300,6 +300,7 @@ _DATE = re.compile(r'\d{4}-\d{1,2}-\d{1,2}(?: \d{1,2}:\d{2})?')
 def _put(c, v):
     """写一个格子，格式留着；写成日期样子的存成日期。"""
     from openpyxl.cell.cell import MergedCell
+    from openpyxl.styles.numbers import is_date_format
     if isinstance(c, MergedCell):
         raise OfficeError('%s 在合并的格子里，要写合并区域左上角那个' % c.coordinate)
     if isinstance(v, (list, dict)):
@@ -311,13 +312,41 @@ def _put(c, v):
         if _DATE.fullmatch(v):
             try:
                 d = dt.datetime.strptime(v, '%Y-%m-%d %H:%M' if ':' in v else '%Y-%m-%d')
+                fmt = c.number_format                   # 写进日期以后 openpyxl 会自己换成带 0:00:00 的，所以先看
                 c.value = d
-                if c.number_format == 'General' or not c.is_date:
+                if not is_date_format(fmt):
                     c.number_format = 'yyyy-mm-dd hh:mm' if ':' in v else 'yyyy-mm-dd'
                 return
             except ValueError:
                 pass
     c.value = None if v == '' else v
+
+
+_TEXT_DATE = re.compile(r'\d{4}([-/.])(\d{1,2})\1\d{1,2}(?: \d{1,2}:\d{2})?')
+
+
+def _put_like(ws, c, v):
+    """写日期时跟着这一列原来的写法（先看上面最近的，再看下面的）：原来是文字就写文字，原来是日期就用同样的格式。"""
+    from openpyxl.styles.numbers import is_date_format
+    if isinstance(v, str) and _DATE.fullmatch(v):
+        for r in [*range(c.row - 1, max(0, c.row - 300), -1), *range(c.row + 1, min(ws.max_row, c.row + 300) + 1)]:
+            near = ws._cells.get((r, c.column))
+            if near is None:
+                continue
+            if isinstance(near.value, (dt.datetime, dt.date)):
+                _put(c, v)
+                if isinstance(c.value, dt.datetime) and is_date_format(near.number_format) and (':' not in v or 'h' in near.number_format.lower()):
+                    c.number_format = near.number_format
+                return
+            m = _TEXT_DATE.fullmatch(near.value.strip()) if isinstance(near.value, str) else None
+            if m:
+                _put(c, None)                           # 合并的格子照样拦下来
+                day, _, clock = v.partition(' ')
+                y, mon, d = day.split('-')
+                pad = '%02d' if len(m[2]) == 2 else '%d'
+                c.value = m[1].join((y, pad % int(mon), pad % int(d))) + (' ' + clock if clock else '')
+                return
+    _put(c, v)
 
 
 def _copy_style(a, b):
@@ -447,7 +476,7 @@ def excel_edit(folder, path, sheet='', cells=None, append_rows=None, save_as='')
         if not re.fullmatch(r'[A-Z]{1,3}[1-9]\d{0,5}', at):
             raise OfficeError('格子要写成 B3 这样：%s' % at[:20])
         was = _show(ws[at].value)
-        _put(ws[at], v)
+        _put_like(ws, ws[at], v)
         said.append('%s：%s → %s' % (at, was or '空', _show(ws[at].value) or '空'))
     if rows:
         bottom = _last_row(ws)
@@ -472,10 +501,8 @@ def excel_edit(folder, path, sheet='', cells=None, append_rows=None, save_as='')
                     continue                            # 模板里这一行本来就有公式
                 if v in (None, '') and up is not None and up.data_type == 'f' and isinstance(up.value, str):      # 上一行这一列是公式：跟着往下填
                     c.value = Translator(up.value, up.coordinate).translate_formula(c.coordinate)
-                elif isinstance(v, str) and _DATE.fullmatch(v) and up is not None and isinstance(up.value, str) and _DATE.fullmatch(up.value):
-                    c.value = v                         # 这一列的日期本来就是文字，跟着写文字
                 else:
-                    _put(c, v)
+                    _put_like(ws, c, v)
         for t in ws.tables.values():
             m = re.fullmatch(r'(.+:[A-Z]+)(\d+)', t.ref)
             if m and int(m[2]) == last:

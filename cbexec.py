@@ -150,9 +150,21 @@ def office_ready():
     return os.path.isfile(_OFFICE_PY) and all(importlib.util.find_spec(m) for m in ('openpyxl', 'docx'))
 
 
-def mcp_dir(root, names, folder):
-    """插件配置放哪：自带的那个只许动这件活的文件夹，文件夹写在配置里，所以每个文件夹各放一份。"""
+def mcp_dir(root, names, folder, temp=()):
+    """插件配置放哪：自带的那个只许动这件活的文件夹，文件夹写在配置里，所以每个文件夹各放一份。
+    temp：这件活临时带的插件；另放一份，不然别人常开着的进程会以为插件设置变了，跟着重开。"""
+    if temp:
+        root = os.path.join(root, 'temp')
     return os.path.join(root, hashlib.sha1(os.path.abspath(folder).lower().encode('utf-8')).hexdigest()[:10]) if OFFICE in (names or []) else root
+
+
+# 临时带上的插件里不给用的：删文件、改共享、换账号（2026-12-14）。微信里一句话就能派活，这几样收不回来
+TEMP_DENY = {'google-drive': ('deleteItem', 'shareFile', 'addPermission', 'updatePermission', 'removePermission', 'manage_accounts',
+                              'moveItem', 'restoreRevision', 'createCalendarEvent', 'updateCalendarEvent', 'deleteCalendarEvent')}
+
+
+def mcp_deny_rules(temp):
+    return ['DeferExecuteTool(mcp__%s__%s)' % (n, t) for n in temp or () for t in TEMP_DENY.get(n, ())]
 
 
 def mcp_allow_rules(names):
@@ -196,11 +208,12 @@ def mcp_names(home):
     return [n for n in names if n != OFFICE] + ([OFFICE] if office_ready() else [])
 
 
-def mcp_config_file(names, home, out_dir, folder=None):
+def mcp_config_file(names, home, out_dir, folder=None, temp=()):
     """放行的插件里、在 WorkBuddy 桌面版配置（~/.workbuddy/mcp.json）里开着的，写成一份
     --mcp-config 文件，返回路径；没有返回 None。
 
-    codebuddy -p 不读 WorkBuddy 桌面版的插件配置（实测），所以要显式传进去。folder：这件活的文件夹，自带的插件只许动它。"""
+    codebuddy -p 不读 WorkBuddy 桌面版的插件配置（实测），所以要显式传进去。folder：这件活的文件夹，自带的插件只许动它。
+    temp：这件活临时要用的，在 WorkBuddy 里关着也带上（只是不平时带，设置还在）。"""
     names = [n for n in (names or []) if MCP_NAME.fullmatch(str(n or ''))]
     if not names:
         return None
@@ -210,7 +223,8 @@ def mcp_config_file(names, home, out_dir, folder=None):
     except Exception:
         servers = {}
     picked = {n: servers[n] for n in names
-              if n != OFFICE and isinstance(servers.get(n), dict) and servers[n].get('disabled') is not True}
+              if n != OFFICE and isinstance(servers.get(n), dict) and (servers[n].get('disabled') is not True or n in (temp or ()))}
+    picked = {n: {k: x for k, x in v.items() if k != 'disabled'} for n, v in picked.items()}
     if OFFICE in names and folder and office_ready():
         picked[OFFICE] = {'command': sys.executable, 'args': [_OFFICE_PY, '--mcp', os.path.abspath(folder)]}
     if not picked:
@@ -349,6 +363,7 @@ def slim_tools(tools, job, expert=None):
 
 def build_args(exe, job, expert=None, mcp_file=None, skip=False):
     """job：{'session' 对话号, 'resume' 是不是续上, 'model', 'effort', 'tools' 放行的工具, 'mcp' 放行的插件,
+    'mcp_temp' 其中这件活临时带的,
     'skills', 'slim', 'kit' 主控自己写的专家}，缺了当没有。expert：list_experts() 里的一项，给了就让这个专家来做。
     接着同一段对话做：第一次 --session-id 新建，之后 --resume 续上，要在同一个目录里跑。
     skip：跳过所有确认，只有本机模式、用户自己打开过才会是 True。"""
@@ -369,7 +384,8 @@ def build_args(exe, job, expert=None, mcp_file=None, skip=False):
         if rules:
             # MCP 工具都经 DeferExecuteTool 调用；--allowedTools 对它无效（实测），要写进 settings 的
             # permissions.allow，按插件名限定，没列的插件仍然拒绝
-            args += ['--settings', json.dumps({'permissions': {'allow': rules}})]
+            deny = mcp_deny_rules(job.get('mcp_temp'))
+            args += ['--settings', json.dumps({'permissions': dict({'allow': rules}, **({'deny': deny} if deny else {}))})]
     if mcp_file:
         args += ['--mcp-config', mcp_file]
     return args + pick_model(job.get('model'), job.get('effort'))

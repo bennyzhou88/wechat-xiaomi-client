@@ -191,7 +191,7 @@ class Host:
             log.warning('主控要放行 %s，这台电脑的 config.json 没写 allow_tools，没放', '、'.join(no))
         return {'session': self._one(job.get('session'), r'[0-9a-fA-F-]{8,64}'), 'resume': job.get('resume') is True,
                 'model': self._one(job.get('model'), r'[\w.\-:/]{1,80}'), 'effort': str(job.get('effort') or ''),
-                'tools': [t for t in tools if t not in no], 'mcp': words('mcp', cbexec.MCP_NAME.pattern),
+                'tools': [t for t in tools if t not in no], 'mcp': words('mcp', cbexec.MCP_NAME.pattern), 'mcp_temp': words('mcp_temp', cbexec.MCP_NAME.pattern),
                 'skills': words('skills', r'[^\\/:*?"<>|]{1,80}'), 'slim': job.get('slim') is not False}
 
     @staticmethod
@@ -207,9 +207,9 @@ class Host:
         exe, expert, job = self._need_exe(), self._expert(job.get('agent'), kit), self._clean(job)
         d = self._dir(key)
         with self._busy(key):
-            mcp_dir = cbexec.mcp_dir(os.path.join(self.folder, '.mcp', *([expert['agent']] if kit else [])), job['mcp'], d)      # 每位自己的专家插件不一样，各放各的
+            mcp_dir = cbexec.mcp_dir(os.path.join(self.folder, '.mcp', *([expert['agent']] if kit else [])), job['mcp'], d, job['mcp_temp'])      # 每位自己的专家插件不一样，各放各的
             cbexec.sync_skills(d, job['skills'], expert['path'] if kit else self.home)
-            args = cbexec.build_args(exe, job, expert, cbexec.mcp_config_file(job['mcp'], self.home, mcp_dir, d))
+            args = cbexec.build_args(exe, job, expert, cbexec.mcp_config_file(job['mcp'], self.home, mcp_dir, d, job['mcp_temp']))
             before = cbexec.scan(d)
             on_text = (lambda t: say(self._theirs(t, d))) if talk and say else None
             prompt, t0 = prompt.replace(HERE_MARK, d), time.time()

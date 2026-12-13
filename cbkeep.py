@@ -179,6 +179,33 @@ class Proc:
         if self.alive():
             cbexec.kill_tree(self.p)
 
+    def _say(self, msg):
+        try:
+            self.p.stdin.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8'))
+            self.p.stdin.flush()
+        except OSError:
+            pass                             # 已经退出了：接着读会读到结束
+
+    def _refuse(self, line):
+        """要用没放行的工具时，常开的进程会问一声「允许吗」然后一直等；后台没人点，马上回不允许，让它换个办法
+        （2026-12-14 实机：干等了 180 秒，被当成模型卡住）。是在问就返回 True。"""
+        if '"control_request"' not in line:
+            return False
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(ev, dict) or ev.get('type') != 'control_request':
+            return False
+        req = ev.get('request') or {}
+        if req.get('subtype') == 'can_use_tool':
+            log.info('CodeBuddy 想用没放行的 %s，没答应', req.get('tool_name'))
+            self._say({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': ev.get('request_id'), 'response': {
+                'behavior': 'deny', 'message': '这个没有放行，后台也没有人能点允许。换个办法，或者直说做不了。'}}})
+        else:
+            self._say({'type': 'control_response', 'response': {'subtype': 'error', 'request_id': ev.get('request_id'), 'error': 'not supported'}})
+        return True
+
     def turn(self, prompt, timeout, on_text, stall):
         """说一句，等它做完。返回 (退出码, 答复, 出错信息)；卡住抛 Stalled，超时抛 TimeoutError（调用方关掉进程）。"""
         while True:                          # 上一轮说完以后冒出来的零碎输出不算这一轮的
@@ -190,11 +217,7 @@ class Proc:
                 break
         self.err.clear()
         msg = {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': prompt}]}}
-        try:
-            self.p.stdin.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8'))
-            self.p.stdin.flush()
-        except OSError:
-            pass                             # 已经退出了：下面会读到结束
+        self._say(msg)
         st = Stream(on_text or (lambda _t: None))
         end, quiet = time.time() + timeout, time.time()
         while True:
@@ -216,6 +239,8 @@ class Proc:
                     code = 1
                 return code, text, err
             quiet, self.seen = time.time(), True
+            if self._refuse(line):
+                continue
             st.feed(line)
             if st.result is not None:
                 break

@@ -357,7 +357,7 @@ def slim_tools(tools, job, expert=None):
     if job.get('skills') or os.path.isdir(os.path.join((expert or {}).get('path') or '', 'skills') if (expert or {}).get('path') else ''):
         names.append('Skill')
     if job.get('mcp'):
-        names += ['ToolSearch', 'DeferExecuteTool']
+        names += ['ToolSearch', 'DeferExecuteTool', 'WaitForMcpServers']      # 最后一个：插件启动慢时等它连上，少了就一直找不到工具
     return ['--tools', ','.join(dict.fromkeys(names))]
 
 

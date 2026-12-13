@@ -7,7 +7,7 @@
 
 ## 怎么装
 
-1. 装 [Python 3.13](https://www.python.org/downloads/)，安装时勾上「Add Python to PATH」。
+1. 装 [Python 3.14.11](https://www.python.org/downloads/release/python-31411/)（已知能正常运行的版本；别装 3.15，有的依赖装不上），安装时勾上「Add Python to PATH」。
 2. 下载这个仓库（绿色的 Code 按钮 → Download ZIP），解压到一个固定的文件夹。
 3. 打开电脑微信并登录。
 4. 在主控的配置页「系统 → 被控端」里选「微信在另一台电脑上」，点「复制连接码」。

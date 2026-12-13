@@ -11,6 +11,8 @@
   * 工作目录里有哪些文件（两台电脑之间对文件用）
 """
 import glob
+import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -140,6 +142,17 @@ def describe(md_path, limit=200):
 
 # ---------------------------------------------------------------- 插件（MCP）
 MCP_NAME = re.compile(r'[A-Za-z0-9_.\-]{1,60}')
+OFFICE = 'wb-office'                # 程序自带的插件：读写 Excel、Word（office_tools.py），不用在 WorkBuddy 里装
+_OFFICE_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'office_tools.py')
+
+
+def office_ready():
+    return os.path.isfile(_OFFICE_PY) and all(importlib.util.find_spec(m) for m in ('openpyxl', 'docx'))
+
+
+def mcp_dir(root, names, folder):
+    """插件配置放哪：自带的那个只许动这件活的文件夹，文件夹写在配置里，所以每个文件夹各放一份。"""
+    return os.path.join(root, hashlib.sha1(os.path.abspath(folder).lower().encode('utf-8')).hexdigest()[:10]) if OFFICE in (names or []) else root
 
 
 def mcp_allow_rules(names):
@@ -168,7 +181,7 @@ def write_if_changed(path, text):
 
 
 def mcp_names(home):
-    """WorkBuddy / CodeBuddy 配置里开着的插件名（只读名字，不读命令和密钥）。"""
+    """WorkBuddy / CodeBuddy 配置里开着的插件名（只读名字，不读命令和密钥），加上自带的。"""
     names, me = [], os.path.expanduser('~')
     for p in (os.path.join(home, 'mcp.json'), os.path.join(me, '.codebuddy.json'), os.path.join(me, '.codebuddy', 'mcp.json')):
         try:
@@ -180,14 +193,14 @@ def mcp_names(home):
         for n, v in servers.items() if isinstance(servers, dict) else ():
             if isinstance(n, str) and n not in names and not (isinstance(v, dict) and v.get('disabled') is True):
                 names.append(n)
-    return names
+    return [n for n in names if n != OFFICE] + ([OFFICE] if office_ready() else [])
 
 
-def mcp_config_file(names, home, out_dir):
+def mcp_config_file(names, home, out_dir, folder=None):
     """放行的插件里、在 WorkBuddy 桌面版配置（~/.workbuddy/mcp.json）里开着的，写成一份
     --mcp-config 文件，返回路径；没有返回 None。
 
-    codebuddy -p 不读 WorkBuddy 桌面版的插件配置（实测），所以要显式传进去。"""
+    codebuddy -p 不读 WorkBuddy 桌面版的插件配置（实测），所以要显式传进去。folder：这件活的文件夹，自带的插件只许动它。"""
     names = [n for n in (names or []) if MCP_NAME.fullmatch(str(n or ''))]
     if not names:
         return None
@@ -195,9 +208,11 @@ def mcp_config_file(names, home, out_dir):
         with open(os.path.join(home, 'mcp.json'), encoding='utf-8') as f:
             servers = (json.load(f) or {}).get('mcpServers') or {}
     except Exception:
-        return None
+        servers = {}
     picked = {n: servers[n] for n in names
-              if isinstance(servers.get(n), dict) and servers[n].get('disabled') is not True}
+              if n != OFFICE and isinstance(servers.get(n), dict) and servers[n].get('disabled') is not True}
+    if OFFICE in names and folder and office_ready():
+        picked[OFFICE] = {'command': sys.executable, 'args': [_OFFICE_PY, '--mcp', os.path.abspath(folder)]}
     if not picked:
         return None
     return write_if_changed(os.path.join(out_dir, 'mcp.json'),

@@ -207,9 +207,9 @@ class Host:
         exe, expert, job = self._need_exe(), self._expert(job.get('agent'), kit), self._clean(job)
         d = self._dir(key)
         with self._busy(key):
-            mcp_dir = os.path.join(self.folder, '.mcp', *([expert['agent']] if kit else []))      # 每位自己的专家插件不一样，各放各的
+            mcp_dir = cbexec.mcp_dir(os.path.join(self.folder, '.mcp', *([expert['agent']] if kit else [])), job['mcp'], d)      # 每位自己的专家插件不一样，各放各的
             cbexec.sync_skills(d, job['skills'], expert['path'] if kit else self.home)
-            args = cbexec.build_args(exe, job, expert, cbexec.mcp_config_file(job['mcp'], self.home, mcp_dir))
+            args = cbexec.build_args(exe, job, expert, cbexec.mcp_config_file(job['mcp'], self.home, mcp_dir, d))
             before = cbexec.scan(d)
             on_text = (lambda t: say(self._theirs(t, d))) if talk and say else None
             prompt, t0 = prompt.replace(HERE_MARK, d), time.time()

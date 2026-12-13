@@ -4,5 +4,8 @@ wechatauto-replica[guia]>=1.3.0.3
 websockets>=15,<18
 psutil
 requests
+# 专家读写 Excel、Word（office_tools.py）
+openpyxl
+python-docx
 # 界面锁、防止两个程序管同一个微信号（Windows 命名互斥量）
 pywin32

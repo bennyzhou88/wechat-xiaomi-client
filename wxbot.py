@@ -28,6 +28,7 @@ wxbot —— 兼容层
 """
 
 import contextlib
+import ctypes
 import glob
 import logging
 import os
@@ -2436,6 +2437,51 @@ class WeChat(_BaseWeChat):
             wxlog.warning("增量读取朋友圈失败: %s" % e)
             return [], None
 
+    def _moment_tids(self):
+        conn = self._moment_db()._open_sns()
+        try:
+            return {r[0] for r in conn.execute("SELECT tid FROM SnsTimeLine")}
+        finally:
+            conn.close()
+
+    def RefreshMoments(self, pages=3, idle=0):
+        """在微信里点开朋友圈、往下翻几屏，让微信把新动态下载到本机（不点开它不会下载），再切回聊天页。
+        会动界面十几秒；idle：键盘鼠标要这么多秒没动过才点（有人在用就不抢）。返回 {'ok': 点开了没有, 'new': 本机多了几条, 'why': 没成的原因}。"""
+        import uiautomation
+        from wechatauto.moment import Moment
+        from wechatauto.uia_driver import WeChatUIA
+        if idle and _idle_seconds() < idle:
+            return {"ok": False, "new": 0, "why": "有人正在用那台电脑，过一会儿再点"}
+        why = ""
+        before = self._moment_tids()
+        with ui_operation("翻朋友圈"), uiautomation.UIAutomationInitializerInThread():
+            hwnd = self._gui.main_hwnd
+            try:
+                m = Moment(self)
+                if not self.SwitchToMoments() or not m._ensure_window_foreground():
+                    why = "没点开朋友圈"
+                else:
+                    time.sleep(4)
+                    m._scroll_to_top()
+                    time.sleep(2)
+                    for _ in range(max(0, min(int(pages), 20))):
+                        if not m._scroll(-120, 8):
+                            why = "翻不动（微信窗口被挡住了）"
+                            break
+                        time.sleep(2)
+            except Exception as e:
+                why = "点开朋友圈时出错：%s" % e
+                log.warning("翻朋友圈失败：%s", e)
+            finally:
+                self._gui._current_chat = None         # 换过页了，下次发消息要重新认一遍聊天
+                try:
+                    if not WeChatUIA(hwnd=hwnd).back_to_chat_tab():
+                        log.warning("翻完朋友圈没切回聊天页，下次发消息时会再试")
+                except Exception as e:
+                    log.warning("翻完朋友圈没切回聊天页：%s", e)
+        new = len(self._moment_tids() - before)
+        return {"ok": not why, "new": new, "why": why}
+
     def GetMomentInteractions(self, only_unread=False, limit=50):
         """他人对我朋友圈的点赞/评论通知（SnsMessage_tmp3，纯读库）。
 
@@ -2464,6 +2510,16 @@ class WeChat(_BaseWeChat):
         except Exception as e:
             wxlog.warning("VoiceCall 失败 (%s): %s", user_id, e)
             return False
+
+
+def _idle_seconds():
+    """键盘鼠标多少秒没动过。"""
+    class Info(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    i = Info(ctypes.sizeof(Info), 0)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(i)):
+        return 1e9
+    return ((ctypes.windll.kernel32.GetTickCount() - i.dwTime) & 0xFFFFFFFF) / 1000
 
 
 # ---------------------------------------------------------------- 绑定指定的微信号

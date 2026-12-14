@@ -162,6 +162,8 @@ _db_lock = threading.Lock()
 # 要缓存的 wechatauto.db 里的读内存函数（参数都是一个 pid）：图片密钥种子、老版本 cfg 主密钥。
 # 后者在种子没取到时会把微信的 9 个进程挨个扫一遍（2026-12-06 开发机实测：库默认拿第一个
 # Weixin.exe 取种子，那是个子进程，永远取不到，于是每建一次 WeChatDB 都全扫一遍）。
+# 1.3.0.5 起取不到图片种子时会整个扫一遍微信内存（40～60 秒），而且每解一张图都来一次：也要记住
+SCAN_FUNCS = ('scan_cfg_dword_by_wxid', 'scan_cfg_dword_by_xor')
 CACHED_FUNCS = ('extract_image_key_seed', 'extract_master_key_from_cfg')
 
 
@@ -290,17 +292,47 @@ def _make_cached(name):
     return f
 
 
+def _make_scan(name):
+    """扫到的：这个微信进程里一直用，并按账号长期存成图片种子（下次启动不用再扫）；没扫到：一小时内不再扫。"""
+    def f(pid, what, validate=None):
+        pk = _proc_key(pid)
+        key = '%s|%s|%s' % (name, what, pk)
+        with _seed_lock:
+            disk = _load_seed_file()
+            for hit in (_seed_mem.get(key), disk.get(key)) if pk else ():
+                if _fresh(hit) and _passes(validate, hit):
+                    return hit['v'][0] if 'v' in hit else None
+            SCANS[name] = SCANS.get(name, 0) + 1
+            got = _orig[name](pid, what, validate)
+            if pk is None:
+                return got
+            young = time.time() - float(pk.split(':')[1]) < YOUNG_SECONDS
+            hit = _seed_mem[key] = {'v': [got]} if got else {'miss': time.time(), 'young': young}
+            if got or not young:
+                live = _prune(disk)
+                live[key] = hit
+                akey = _acct_key(CACHED_FUNCS[0], pid) if got else None
+                if akey and akey not in live:
+                    acct = akey.split(ACCT_PREFIX)[-1]
+                    live[akey] = {'v': [got, None], 'acct': acct, 'wxid': wxid_of(acct), 't': int(time.time())}
+                _save_seed_file(live)
+            return got
+    f._wechatbot_cached = True
+    f.__name__ = name
+    return f
+
+
 def install_seed_cache():
     try:
         import wechatauto.db as D
     except Exception:
         return False
-    for name in CACHED_FUNCS:
+    for name in CACHED_FUNCS + SCAN_FUNCS:
         fn = getattr(D, name, None)
         if fn is None or getattr(fn, '_wechatbot_cached', False):
             continue
         _orig[name] = fn
-        setattr(D, name, _make_cached(name))
+        setattr(D, name, (_make_scan if name in SCAN_FUNCS else _make_cached)(name))
     return True
 
 

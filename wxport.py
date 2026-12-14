@@ -32,7 +32,7 @@ LIVE = {
     '读消息': ('ResolveSession', 'GetNickname', 'GetGroupMembers', 'GetRecentItems', 'GetQuotedItem', 'GetHistoryText', 'MyRecallSince'),
     '取附件': ('DownloadItemMedia', 'FetchImageOriginal', 'OpenMergeImages'),
     '防撤回': ('StartRecallGuard', 'StopRecallGuard', 'GetRecalled'),
-    '朋友圈': ('GetMoments', 'GetNewMoments', 'GetMomentInteractions'),
+    '朋友圈': ('RefreshMoments', 'GetMoments', 'GetNewMoments', 'GetMomentInteractions'),
 }
 
 MESSAGE = ('to_text', 'get_url', 'get_messages', 'shard', 'raw_content', 'msg_source', 'save_emoji', 'merge_items',

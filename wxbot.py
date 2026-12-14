@@ -2532,7 +2532,6 @@ def create_wechat(target=""):
     """
     import wechat_accounts as WA
     from wechatauto.guia import WeChatGUI
-    from wechatauto.db import WeChatDB, extract_image_key_seed
 
     acc, err, accounts = WA.pick(target)       # 尽量只给要管的号建库（少扫微信内存）
     if not accounts and not str(target or "").strip():
@@ -2552,14 +2551,6 @@ def create_wechat(target=""):
     db = acc.extra.get("db") or WA.db_for(acc)
     if db.account != acc.account:
         raise RuntimeError("数据库账号（%s）和微信窗口账号（%s）对不上" % (db.account, acc.account))
-    if len(accounts) > 1:
-        # 图片密钥：wechatauto 默认从第一个 Weixin.exe 取，多开时要从这个号自己的进程取
-        try:
-            seed = extract_image_key_seed(acc.pid)
-            if seed:
-                db.cfg_dword, db.image_digest = seed
-        except Exception as e:
-            log.warning("读取 %s 的图片密钥失败（转发图片可能不可用）：%s", acc.label(), e)
     # 微信重启后重新找窗口：只找这个号的窗口，不会挂到另一个号上
     gui._find_main_window = lambda title=None: WA.find_window_for_account(acc.account)
 

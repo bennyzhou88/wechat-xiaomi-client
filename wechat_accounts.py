@@ -11,6 +11,7 @@ config.py 的 WECHAT_ACCOUNT 填这套程序要管的号：微信昵称、wxid�
     宁可不启动，也不拿错号收发消息。
 """
 import ctypes
+import hashlib
 import json
 import logging
 import os
@@ -162,9 +163,17 @@ _db_lock = threading.Lock()
 # 要缓存的 wechatauto.db 里的读内存函数（参数都是一个 pid）：图片密钥种子、老版本 cfg 主密钥。
 # 后者在种子没取到时会把微信的 9 个进程挨个扫一遍（2026-12-06 开发机实测：库默认拿第一个
 # Weixin.exe 取种子，那是个子进程，永远取不到，于是每建一次 WeChatDB 都全扫一遍）。
-# 1.3.0.5 起取不到图片种子时会整个扫一遍微信内存（40～60 秒），而且每解一张图都来一次：也要记住
+# 2026-12-14 用户定：尽量少读微信内存，读多了容易被封号。所以
+#   图片种子：用硬盘上的图片算（imgkey.py），不读内存；wechatauto 1.3.0.5 起新加的整机扫描一律不做。
+#   数据库密钥：存着的都能用就一点不读；真缺了才整机扫一遍，扫过没有的不反复扫（_may_scan）。
 SCAN_FUNCS = ('scan_cfg_dword_by_wxid', 'scan_cfg_dword_by_xor')
-CACHED_FUNCS = ('extract_image_key_seed', 'extract_master_key_from_cfg')
+CACHED_FUNCS = ('extract_master_key_from_cfg',)
+MASTER_FUNC = 'extract_master_key_from_cfg'
+IMAGE_FUNC = 'extract_image_key_seed'
+IMAGE_RETRY_SECONDS = 86400       # 图片种子没算出来，多久后再算
+MAIN_DBS = ('message', 'session', 'contact')      # 缺了就收不到消息的库：扫不到隔一小时可以再扫
+_image_lock = threading.Lock()
+_image_seen = {}                  # 账号目录 → 上次看过的时间（别每张解不开的图都去翻文件）
 
 
 def _proc_key(pid):
@@ -292,34 +301,164 @@ def _make_cached(name):
     return f
 
 
-def _make_scan(name):
-    """扫到的：这个微信进程里一直用，并按账号长期存成图片种子（下次启动不用再扫）；没扫到：一小时内不再扫。"""
-    def f(pid, what, validate=None):
-        pk = _proc_key(pid)
-        key = '%s|%s|%s' % (name, what, pk)
+def _nothing(*a, **kw):
+    """整个扫一遍微信内存：不做。"""
+    return None
+
+
+def stored_seed(acct):
+    """这个号存着的图片种子 (种子, 摘要)；没有返回 None。"""
+    hit = _load_seed_file().get(IMAGE_FUNC + '|' + ACCT_PREFIX + acct)
+    v = hit.get('v') if isinstance(hit, dict) else None
+    return (v[0], v[1] if len(v) > 1 else None) if v and v[0] else None
+
+
+def _seed_of_pid(pid, *a, **kw):
+    """代替 wechatauto 的 extract_image_key_seed：只给存着的，不读内存。"""
+    hit = account_of_pid(pid)
+    return stored_seed(hit[1]) if hit else None
+
+
+_seed_of_pid._wechatbot_cached = True
+
+
+def image_seed(db):
+    """这个号的图片种子：存着的能解开最近的图片就用它，不然用图片文件算一次并存下来。没有返回 None。"""
+    import imgkey
+    acct = db.account
+    with _image_lock:
+        have = stored_seed(acct)
+        if time.time() - _image_seen.get(acct, 0) < 600:
+            return have[0] if have else None
+        _image_seen[acct] = time.time()
+        found = imgkey.samples(db.account_dir)
+        if not found or (have and imgkey.check(have[0], db.wxid, found)):
+            return have[0] if have else None
+        key = 'image_calc|' + ACCT_PREFIX + acct
+        miss = (_load_seed_file().get(key) or {}).get('miss') or 0
+        if time.time() - miss < IMAGE_RETRY_SECONDS:
+            return None
+        log.info('[密钥] 第一次解这个号的图片，用本机的图片算密钥（不读微信内存，约一分钟）')
+        start = time.time()
+        try:
+            seed = imgkey.find(db.wxid, found)
+        except Exception as e:
+            log.warning('[密钥] 算图片密钥出错：%s', type(e).__name__)
+            seed = None
         with _seed_lock:
             disk = _load_seed_file()
-            for hit in (_seed_mem.get(key), disk.get(key)) if pk else ():
-                if _fresh(hit) and _passes(validate, hit):
-                    return hit['v'][0] if 'v' in hit else None
-            SCANS[name] = SCANS.get(name, 0) + 1
-            got = _orig[name](pid, what, validate)
-            if pk is None:
-                return got
-            young = time.time() - float(pk.split(':')[1]) < YOUNG_SECONDS
-            hit = _seed_mem[key] = {'v': [got]} if got else {'miss': time.time(), 'young': young}
-            if got or not young:
-                live = _prune(disk)
-                live[key] = hit
-                akey = _acct_key(CACHED_FUNCS[0], pid) if got else None
-                if akey and akey not in live:
-                    acct = akey.split(ACCT_PREFIX)[-1]
-                    live[akey] = {'v': [got, None], 'acct': acct, 'wxid': wxid_of(acct), 't': int(time.time())}
-                _save_seed_file(live)
+            if seed:
+                disk.pop(key, None)
+                disk[IMAGE_FUNC + '|' + ACCT_PREFIX + acct] = {'v': [seed, None], 'acct': acct, 'wxid': wxid_of(acct),
+                                                              't': int(time.time())}
+                log.info('[密钥] 图片密钥算好了，用了 %.0f 秒，以后不用再算', time.time() - start)
+            else:
+                disk[key] = {'miss': time.time()}
+                log.warning('[密钥] 图片密钥没算出来，图片暂时解不开，明天再试')
+            _save_seed_file(disk)
+        return seed
+
+
+def _install_image_key():
+    """解图片：密钥只用存着的和算出来的，找不到也不扫内存。"""
+    from wechatauto.media import MediaDownloader as M
+    orig = M._derive_cfg_key
+    if getattr(orig, '_wechatbot_cached', False):
+        return
+
+    def derive(self, probe=None):
+        got = orig(self, probe)
+        if got:
             return got
-    f._wechatbot_cached = True
-    f.__name__ = name
-    return f
+        seed = image_seed(self.db)
+        if not seed or seed == getattr(self.db, 'cfg_dword', None):
+            return None
+        self.db.cfg_dword, self.db.image_digest = seed, None
+        return orig(self, probe)
+    derive._wechatbot_cached = True
+    M._derive_cfg_key = derive
+    M._scan_aes_key = _nothing
+    if hasattr(M, '_scan_cfg_dword'):
+        M._scan_cfg_dword = _nothing
+
+
+def _missing(db):
+    return [rel for rel, _p, _s in db._db_files if not db._key_works(rel)]
+
+
+def _main_pid(db):
+    """这个号的微信主进程；认不出就用第一个。"""
+    for pid in main_windows():
+        hit = account_of_pid(pid)
+        if hit and hit[1] == db.account:
+            return pid
+    pids = db._find_weixin_pids()
+    return pids[0] if pids else None
+
+
+def _may_scan(db, kind, missing):
+    """为了这几个库能不能整机扫一遍微信内存。扫过还没有的：主要的库隔一小时，别的等微信重启。"""
+    pid = _main_pid(db)
+    pk = _proc_key(pid) if pid else None
+    if pk is None:
+        return False
+    parts = []
+    for rel in sorted(missing):
+        try:
+            with open(db._db_path(rel), 'rb') as f:
+                parts.append(rel + f.read(16).hex())          # 库重建过（开头变了）算新的
+        except Exception:
+            parts.append(rel)
+    key = '|'.join((kind, db.account, hashlib.sha1('\n'.join(parts).encode('utf-8')).hexdigest()[:16], pk))
+    main = any(re.split(r'[\\/]', rel)[0] in MAIN_DBS for rel in missing)
+    with _seed_lock:
+        disk = _load_seed_file()
+        hit = _seed_mem.get(key) or disk.get(key)
+        if hit and (_fresh(hit) or not (main or hit.get('young'))):
+            return False
+        hit = _seed_mem[key] = {'miss': time.time(), 'young': time.time() - float(pk.split(':')[1]) < YOUNG_SECONDS}
+        live = _prune(disk)
+        live[key] = hit
+        _save_seed_file(live)                     # 先记下再扫：中途出错也不会接着又扫
+        SCANS[kind] = SCANS.get(kind, 0) + 1
+    log.warning('[密钥] 缺 %d 个库的钥匙（%s），读一遍微信内存找', len(missing), '、'.join(sorted(missing)[:3]))
+    return True
+
+
+def _install_key_guard():
+    """数据库密钥：存着的都能用就不读内存；缺了先试存着的主密钥，再不行才扫。"""
+    from wechatauto.db import WeChatDB as C
+    if getattr(C.extract_keys, '_wechatbot_cached', False):
+        return
+    load, keys, master, cands = C._load_or_extract_keys, C.extract_keys, C.extract_master_key, C._all_key_candidates
+
+    def extract_keys(self):
+        missing = _missing(self)
+        return keys(self) if missing and _may_scan(self, 'db_scan', missing) else {}
+
+    def extract_master_key(self):
+        if not _missing(self):
+            return None                            # 只是来要图片种子的：那个不从内存取
+        hit = _load_seed_file().get(MASTER_FUNC + '|' + ACCT_PREFIX + self.account) or {}
+        if hit.get('v') and self._master_key_works(hit['v'][0]):
+            return tuple(hit['v'])
+        return master(self)
+
+    def _all_key_candidates(self):
+        missing = _missing(self)                   # 一把能用的都没有才值得再换个办法扫（认错账号目录时）
+        if len(missing) < len(self._db_files) or not _may_scan(self, 'db_scan_all', missing):
+            return set()
+        return cands(self)
+
+    def _load_or_extract_keys(self, master_key=None):
+        load(self, master_key=master_key)
+        if not self.cfg_dword:
+            seed = stored_seed(self.account)
+            if seed:
+                self.cfg_dword, self.image_digest = seed
+    extract_keys._wechatbot_cached = True
+    C.extract_keys, C.extract_master_key = extract_keys, extract_master_key
+    C._all_key_candidates, C._load_or_extract_keys = _all_key_candidates, _load_or_extract_keys
 
 
 def install_seed_cache():
@@ -327,12 +466,18 @@ def install_seed_cache():
         import wechatauto.db as D
     except Exception:
         return False
-    for name in CACHED_FUNCS + SCAN_FUNCS:
+    for name in CACHED_FUNCS:
         fn = getattr(D, name, None)
         if fn is None or getattr(fn, '_wechatbot_cached', False):
             continue
         _orig[name] = fn
-        setattr(D, name, (_make_scan if name in SCAN_FUNCS else _make_cached)(name))
+        setattr(D, name, _make_cached(name))
+    setattr(D, IMAGE_FUNC, _seed_of_pid)
+    for name in SCAN_FUNCS:
+        if hasattr(D, name):
+            setattr(D, name, _nothing)
+    _install_image_key()
+    _install_key_guard()
     return True
 
 
@@ -350,8 +495,6 @@ install_seed_cache()
 EXPORT_FORMAT = 'wbkey1'
 EXPORT_ITERS = 400_000
 EXPORT_MIN_PASS = 8
-MASTER_FUNC = 'extract_master_key_from_cfg'
-IMAGE_FUNC = 'extract_image_key_seed'
 VERIFY_MAX_FILES = 6           # 验主密钥最多试几个库（每个要 25 万次 PBKDF2，约半秒）
 
 

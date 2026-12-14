@@ -31,6 +31,8 @@ ROOTS = ('logs', 'work', 'update')
 MAX_FILE = 50 * 1024 * 1024
 _HEAD = re.compile(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d')
 _SECRET = re.compile(r'(\bwx[a-z]{1,3}\d-|\bsk-|\bBearer\s+)[\w\-.+/=]{12,}')
+# 断线重连、刚启动时微信还没接好：会自己好，体检时不算毛病
+_USUAL = re.compile('没连上主控|连接断了，重连中|正在接微信')
 _PACKAGES = ('wechatauto-replica', 'websockets', 'pillow', 'openpyxl', 'python-docx', 'onnxruntime', 'psutil')
 
 
@@ -246,6 +248,11 @@ def _codebuddy(exe):
 def _workbuddy():
     import win32api
     for base in (os.environ.get('ProgramFiles', ''), os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs')):
+        # 新版装在 versions/<版本>/ 里，外面那个启动程序的版本号不跟着变（2026-12-14 实机）
+        with contextlib.suppress(OSError):
+            got = [n for n in os.listdir(os.path.join(base, 'WorkBuddy', 'versions')) if re.fullmatch(r'\d+(\.\d+)+', n)]
+            if got:
+                return max(got, key=lambda n: [int(x) for x in n.split('.')])
         p = os.path.join(base, 'WorkBuddy', 'WorkBuddy.exe')
         if os.path.isfile(p):
             v = win32api.GetFileVersionInfo(p, '\\')
@@ -301,7 +308,7 @@ def report(agent, here=None):
         bad.append('硬盘只剩 %.1f GB' % (disk.free / 2 ** 30))
     with contextlib.suppress(Exception):
         wrong = logs(200, '报错', 1, os.path.join(here, 'logs'))
-        n = sum(1 for x in wrong.splitlines() if _HEAD.match(x))
-        if n:
-            bad.append('今天日志里有 %d 条警告或报错，最近一条：%s' % (n, [x for x in wrong.splitlines() if _HEAD.match(x)][-1][:200]))
+        wrong = [x for x in wrong.splitlines() if _HEAD.match(x) and not _USUAL.search(x)]
+        if wrong:
+            bad.append('今天日志里有 %d 条警告或报错，最近一条：%s' % (len(wrong), wrong[-1][:200]))
     return {'at': time.time(), 'rows': rows, 'bad': bad}

@@ -43,6 +43,7 @@ import time
 # 鼠标弧线轨迹、控件内随机落点、等待加随机、两次发送最小间隔、2 分钟内发送次数上限。
 # 档位：fast（最快，光标近乎瞬移）< balanced（默认）< natural < calm（最保守）；off = 关掉。
 # 在 config.py 里设 WECHAT_RHYTHM；同名环境变量 WECHATAUTO_RHYTHM 优先。
+import wxutil   # noqa: F401  要在 wechatauto 前面（缺 mfc140u.dll 的电脑，见 wxutil.without_mfc）
 from wechatauto import rhythm as _rhythm
 
 # 本项目自己加的一档：鼠标走 8~16 步的平滑弧线（fast 只有 3~6 步，接近瞬移），

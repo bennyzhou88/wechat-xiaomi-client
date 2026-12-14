@@ -2,6 +2,31 @@
 """机器人和微信底层都用得到、自己不碰微信的小函数（2026-12-11 从 wxbot.py 挪出来：主控上没装微信库也能用）。"""
 import os
 import re
+import sys
+import types
+
+
+def without_mfc():
+    """wechatauto 一导入就要 win32ui，它靠微软 VC++ 运行库里的 mfc140u.dll，没装过的电脑会整个读不了微信
+    （2026-12-14 用户另一台电脑上碰到）。wechatauto 只在一个没人调用的截图函数里用它，所以缺了就放个空的顶上，
+    真用到时再报清楚。**要在第一次导入 wechatauto 之前跑**（wxbot、wechat_accounts 都先导入本文件）。"""
+    try:
+        import win32ui   # noqa: F401
+        return False
+    except ImportError:
+        pass
+    fake = types.ModuleType('win32ui')
+
+    def missing(name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        raise RuntimeError('这台电脑缺微软 VC++ 运行库（mfc140u.dll），装上「Microsoft Visual C++ 2015-2022 x64」再试')
+    fake.__getattr__ = missing
+    sys.modules['win32ui'] = fake
+    return True
+
+
+without_mfc()
 
 # 微信自己的资源域名：卡片 XML 里到处是这种 stodownload / 头像 / 客服链接，
 # 它们是二进制资源的下载地址，**不是**网页链接。以前正文里只要出现这种串就被

@@ -227,6 +227,8 @@ class Host:
                 end = 'timeout'
             files = [(r, v[1], os.path.join(d, *r.split('/'))) for r, v in cbexec.scan(d).items() if before.get(r) != v]
             log.info('%s：%s，%.0f 秒，%d 个文件', '做完了' if not code else '没做成', key, time.time() - t0, len(files))
+            if code:                                   # 以前只写「没做成」，要到主控那边翻原因
+                log.warning('没做成的原因：%s', ' '.join(str({'stalled': '卡住了', 'timeout': '超时'}.get(end, '退出码 %s' % code) + ' ' + (err or text or '')).split())[-400:])
             return {'code': code, 'text': self._theirs(text, d), 'err': self._theirs(err, d), 'end': end, 'files': files}
 
     @staticmethod

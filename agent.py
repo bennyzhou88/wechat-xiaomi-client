@@ -25,6 +25,7 @@ for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程
         break
 
 import cbhost                 # noqa: E402
+import look                   # noqa: E402
 import upgrade                # noqa: E402
 import wxlink as L            # noqa: E402
 import wxport                 # noqa: E402
@@ -150,6 +151,9 @@ class Agent:
         experts：cbhost.Host，用这台电脑上的 CodeBuddy 干活。"""
         self.name, self.folder, self.experts, self.accounts, self.updater = name, folder, experts, accounts, updater
         self._jobs = set()                         # 正在做的活（不算问状态这些）
+        self.doing = {}                            # 编号 → (动作, 什么时候开始的)：体检时看卡在哪
+        self.notable = collections.deque(maxlen=60)    # 最近慢的、没做成的
+        self.allow_look = True                     # 许不许主控看文件和屏幕
         self._updating = threading.Lock()
         self._open = open_wechat
         self.wx = None
@@ -270,7 +274,15 @@ class Agent:
                 return self.accounts.flash(*args)
             if meth == 'update' and self.updater:
                 return self.update(*args)
-            return {'status': self.status, 'logs': read_logs, 'restart': self.restart}[meth](*args, **kw)
+            if meth in ('files', 'file', 'screen') and not self.allow_look:
+                raise ValueError('那台的 config.json 里写了不许看文件和屏幕（allow_look）')
+            if meth == 'file':
+                return L.File(look.copy(args[0], tmp))
+            if meth == 'screen':
+                log.info('主控看了一下屏幕')
+                return L.File(look.screen(args[0] if args else '', tmp))
+            return {'status': self.status, 'logs': look.logs, 'restart': self.restart, 'files': look.files, 'stacks': look.stacks,
+                    'report': lambda: look.report(self)}[meth](*args, **kw)
         if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
             got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
             if meth in ('run', 'kit'):
@@ -449,10 +461,17 @@ class Agent:
         if str(d.get('name')).startswith('ctl.'):
             return self._work(app, d, rec)
         self._jobs.add(d['id'])
+        t0 = time.time()
+        self.doing[d['id']] = (str(d.get('name')), t0)
         try:
             self._work(app, d, rec)
         finally:
             self._jobs.discard(d['id'])
+            self.doing.pop(d['id'], None)
+            err = ((rec['ret'] or {}).get('err') or {}).get('msg') or ''
+            if err or time.time() - t0 > 8:
+                self.notable.append('%s %s %.1f 秒%s' % (time.strftime('%m-%d %H:%M:%S', time.localtime(t0)), d.get('name'),
+                                                        time.time() - t0, '，没做成：' + str(err)[:150] if err else ''))
 
     def _work(self, app, d, rec):
         os.makedirs(rec['dir'], exist_ok=True)
@@ -577,16 +596,6 @@ def log_dir():
     return d
 
 
-def read_logs(lines=300):
-    """今天的日志最后几行。"""
-    p = os.path.join(log_dir(), 'client.log')
-    try:
-        with open(p, encoding='utf-8', errors='replace') as f:
-            return ''.join(collections.deque(f, maxlen=max(1, min(int(lines), 3000))))
-    except OSError:
-        return ''
-
-
 _handlers = []
 
 
@@ -607,6 +616,7 @@ def setup_logging():
     root.setLevel(logging.INFO)
     for x in (h, con):
         x.setFormatter(fmt)
+        x.addFilter(look.Quiet())
         root.addHandler(x)
     _handlers[:] = [h, con]
     logging.getLogger('websockets').setLevel(logging.WARNING)
@@ -614,7 +624,7 @@ def setup_logging():
 
 def load_config():
     """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢、
-    allow_tools 专家还能用哪些工具、allow_update 写 false 就不许主控更新这里的程序、codebuddy 命令的位置、workbuddy_home（后三个一般不用写）。"""
+    allow_tools 专家还能用哪些工具、allow_update 写 false 就不许主控更新这里的程序、allow_look 写 false 就不许主控看文件和屏幕、codebuddy 命令的位置、workbuddy_home（后几个一般不用写）。"""
     with open(os.path.join(HERE, 'config.json'), encoding='utf-8-sig') as f:
         return json.load(f)
 
@@ -643,6 +653,7 @@ def main():
     a = Agent(str(cfg.get('name') or os.environ.get('COMPUTERNAME') or '被控端'),
               os.path.join(HERE, 'temp'), open_wechat, host, Accounts(os.path.join(HERE, 'config.json')),
               Updater(HERE, token, cfg.get('allow_update') is not False, check))
+    a.allow_look = cfg.get('allow_look') is not False
     try:
         code = a.run(urls, token)
     except KeyboardInterrupt:

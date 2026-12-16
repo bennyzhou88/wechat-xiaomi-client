@@ -54,6 +54,29 @@ class Uncertain(RuntimeError):
     """不知道发没发出去（微信在另一台电脑上，中途断了）。不能自动重发，免得对方收到两遍。"""
 
 
+# 两个总闸（2026-12-16）：「只看不说」拦所有往外说话的动作，「不碰微信窗口」拦所有会去点界面的动作。
+# 业务代码用 set_guard 给一个 fn(kind, what, who, detail) → 拦下的原因（None = 放行），kind = 'send' / 'ui'。
+# 本机微信在 wxbot 里查，微信在被控端时在主控的 wxremote 里查（被控端那边不查）。
+SEND_ACTS = ('SendMsg', 'SendFiles', 'VoiceCall', 'tickle', 'select_option')
+UI_ACTS = ('FetchImageOriginal', 'OpenMergeImages', 'RefreshMoments', 'capture')
+_GUARD = [None]
+
+
+def set_guard(fn):
+    _GUARD[0] = fn
+
+
+def blocked(kind, what, who='', detail=''):
+    """要拦就返回原因（一句话），放行返回 None。guard 自己出错时：说话的动作当作拦下（宁可不发），点界面的放行。"""
+    fn = _GUARD[0]
+    if fn is None:
+        return None
+    try:
+        return fn(kind, what, str(who or ''), str(detail or ''))
+    except Exception:
+        return '总闸读不到设置，先不发' if kind == 'send' else None
+
+
 def _int(v, default=0):
     try:
         return int(v)

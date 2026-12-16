@@ -1656,6 +1656,8 @@ class WxMessage:
         """
         if self.type != "emotion":
             return None
+        if wxport.blocked("ui", "capture", getattr(self._chat, "who", "")):
+            return None
         try:
             from wechatauto.wx import _db_row_to_message
 
@@ -1676,6 +1678,8 @@ class WxMessage:
         委托 wechatauto 的 Chat.Poke（右键对方头像 + OCR 菜单）。返回
         是否成功。不指定 who 时拍当前会话对象。
         """
+        if wxport.blocked("send", "tickle", who or getattr(self._chat, "who", "")):
+            return False
         try:
             chat = self._chat
             if chat is None:
@@ -1694,6 +1698,8 @@ class WxMessage:
         """
         if option not in ("撤回", "recall"):
             log.info("select_option(%s) 暂不支持，已忽略", option)
+            return False
+        if wxport.blocked("send", "select_option", getattr(self._chat, "who", ""), option):
             return False
         try:
             chat = self._chat
@@ -1846,6 +1852,10 @@ class WeChat(_BaseWeChat):
         """发出去了返回 True，没发返回 False；按了回车又说不清成没成抛 wxport.Uncertain（不许自动重发）。"""
         who = self._display_name(who)
         at = kwargs.pop("at", None)
+        why = wxport.blocked("send", "SendMsg", who, msg)
+        if why:
+            log.info("没发给 %s（%s）：%s", who, why, str(msg)[:60])
+            return False
         with ui_operation("个微发消息"), self._aim(who):
             since = time.time()
             if at:
@@ -1947,6 +1957,10 @@ class WeChat(_BaseWeChat):
 
     def SendFiles(self, filepath, who=None, **kwargs):
         who = self._display_name(who)
+        why = wxport.blocked("send", "SendFiles", who, filepath)
+        if why:
+            log.info("没发文件给 %s（%s）：%s", who, why, filepath)
+            return False
         with ui_operation("个微发文件"), self._aim(who):
             if isinstance(filepath, str) and filepath.lower().endswith(_IMG_EXTS):
                 try:
@@ -2337,6 +2351,8 @@ class WeChat(_BaseWeChat):
         p = self._local_full_image(uname, item, save_dir)
         if p:
             return p
+        if wxport.blocked("ui", "FetchImageOriginal", chat_name or who):
+            return None
         try:
             from drivers.base import ui_operation
             with ui_operation("点开原图"):
@@ -2352,6 +2368,8 @@ class WeChat(_BaseWeChat):
     def OpenMergeImages(self, who, msg, limit=9):
         """合并转发里的图片本机没有大图：在微信里点开这段聊天记录、逐张点成大图让微信下载（会动界面，
         调用方要拿着发送锁）。返回还缺几张；走不通返回 None。"""
+        if wxport.blocked("ui", "OpenMergeImages", who):
+            return None
         left = msg.merge_missing(limit)
         title = msg.merge_title()
         if not left or not title:
@@ -2453,6 +2471,9 @@ class WeChat(_BaseWeChat):
         from wechatauto.uia_driver import WeChatUIA
         if idle and _idle_seconds() < idle:
             return {"ok": False, "new": 0, "why": "有人正在用那台电脑，过一会儿再点"}
+        why = wxport.blocked("ui", "RefreshMoments")
+        if why:
+            return {"ok": False, "new": 0, "why": why}
         why = ""
         before = self._moment_tids()
         with ui_operation("翻朋友圈"), uiautomation.UIAutomationInitializerInThread():
@@ -2503,6 +2524,8 @@ class WeChat(_BaseWeChat):
 
         需 UIA 驱动可用（热激活后生效）；失败时返回 False 由调用方降级。
         """
+        if wxport.blocked("send", "VoiceCall", user_id):
+            return False
         try:
             with ui_operation("个微语音通话"):      # 和发消息共用界面锁，别同时点
                 chat = _BaseChat(user_id, self._gui, self._db)

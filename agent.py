@@ -356,7 +356,8 @@ class Agent:
                 log.info('主控看了一下屏幕')
                 return L.File(look.screen(args[0] if args else '', tmp))
             return {'status': self.status, 'logs': look.logs, 'restart': self.restart, 'files': look.files, 'stacks': look.stacks,
-                    'report': lambda: look.report(self), 'voice': voice_ctl}[meth](*args, **kw)
+                    'report': lambda: look.report(self), 'voice': voice_ctl,
+                    'back': self.back}[meth](*args, **kw)
         if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
             got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
             if meth in ('run', 'kit'):
@@ -496,10 +497,20 @@ class Agent:
 
     def restart(self):
         log.info('主控让重启')
+        return self._quit(RESTART)
+
+    def back(self):
+        """这台是从主控降下来的（migrate.py）：主控让它换回主控。退出 77，那台的配置页接着打开。"""
+        if not os.environ.get('WB_MIGRATED'):
+            raise ValueError('这台不是从主控降成被控端的，没有原来的主控可换回')
+        log.info('主控让这台换回主控')
+        return self._quit(77)
+
+    def _quit(self, code):
 
         def later():
             time.sleep(1)
-            self.exit_code = RESTART
+            self.exit_code = code
             w = self.wire
             if w is not None:
                 with contextlib.suppress(Exception):

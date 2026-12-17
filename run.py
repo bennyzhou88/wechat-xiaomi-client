@@ -24,6 +24,7 @@ MIRRORS = ['--index-url', 'https://mirrors.aliyun.com/pypi/simple/',
            '--extra-index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple',
            '--trusted-host', 'mirrors.aliyun.com', '--trusted-host', 'pypi.tuna.tsinghua.edu.cn']
 RESTART = 75
+BACK = 77                                          # 从主控降下来的：换回主控（migrate.py）
 
 
 def deps():
@@ -64,7 +65,7 @@ def watch():
         except subprocess.TimeoutExpired:
             p.kill()
         raise
-    if code not in (0, RESTART) and upgrade.trial(HERE) and upgrade.back(HERE, '新版打开就出错退出（%s）' % code):
+    if code not in (0, RESTART, BACK) and upgrade.trial(HERE) and upgrade.back(HERE, '新版打开就出错退出（%s）' % code):
         return RESTART
     return code
 
@@ -109,8 +110,8 @@ def main():
     while True:
         begin = time.time()
         code = watch()
-        if code == 0:
-            return 0
+        if code in (0, BACK):
+            return code
         if code == RESTART:
             print('正在重启……', flush=True)
             while not ready():

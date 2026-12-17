@@ -57,6 +57,50 @@ def version():
         return '开发'
 
 
+_SV = []
+
+
+def sensevoice():
+    """语音转文字（和主控同一个 sensevoice.py，跟着更新包来，放在 assistant/ 下）；没有返回 None。"""
+    if _SV:
+        return _SV[0]
+    import importlib.util
+    for base in (HERE, os.path.dirname(HERE)):
+        p = os.path.join(base, 'assistant', 'sensevoice.py')
+        if os.path.isfile(p):
+            spec = importlib.util.spec_from_file_location('client_sensevoice', p)
+            m = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(m)
+            except Exception as e:
+                log.warning('语音转文字的程序打不开：%s', e)
+                return None
+            _SV.append(m)
+            return m
+    return None
+
+
+def voice_state():
+    sv = sensevoice()
+    if sv is None:
+        return None
+    try:
+        return {k: v for k, v in sv.status().items() if k in ('installed', 'running', 'text', 'error')}
+    except Exception:
+        return None
+
+
+def voice_ctl(op='status'):
+    """主控让这台装语音转文字（下载约 230 MB 的模型、装几个 Python 包），或者看装到哪了。"""
+    sv = sensevoice()
+    if sv is None:
+        raise ValueError('这台的被控端还没有语音转文字的程序，先更新被控端')
+    if op == 'install' and not sv.installed():
+        log.info('主控让这台装语音转文字')
+        sv.start_install()
+    return voice_state()
+
+
 def files_in(x):
     """结果里指向本机文件的路径标出来，跟着一起传。"""
     if isinstance(x, str) and os.path.isabs(x) and os.path.isfile(x):
@@ -165,6 +209,7 @@ class Agent:
         self.started = time.time()
         self.last_in = self.last_out = 0
         self.apps = {}
+        self.cache = L.Cache(os.path.join(HERE, 'temp', 'have'))    # 传给主控的文件留几天，主控传回来时只说指纹
         self.wire = None
         self.web = None                            # 这台电脑上的网页（web.py），回答经这里交给它
         self.secure = None                         # Client S（secure.py 的 Secure）：开着才有
@@ -230,7 +275,8 @@ class Agent:
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
-                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None,
+                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True,
+                'voice': voice_state(),
                 'update': self.updater.view() if self.updater else None}
 
     def report(self):
@@ -310,7 +356,7 @@ class Agent:
                 log.info('主控看了一下屏幕')
                 return L.File(look.screen(args[0] if args else '', tmp))
             return {'status': self.status, 'logs': look.logs, 'restart': self.restart, 'files': look.files, 'stacks': look.stacks,
-                    'report': lambda: look.report(self)}[meth](*args, **kw)
+                    'report': lambda: look.report(self), 'voice': voice_ctl}[meth](*args, **kw)
         if kind == 'cb' and self.experts is not None and meth in cbhost.ACTIONS:      # 派活不用等微信
             got = getattr(self.experts, meth)(*args, **dict(kw, **({'say': say} if meth == 'run' else {})))
             if meth in ('run', 'kit'):
@@ -319,6 +365,11 @@ class Agent:
         if kind == 'al' and meth == 'get':                 # 看相册里的照片：不用等微信
             p = album.Album(HERE).get(*args)
             return L.File(p) if p else None
+        if kind == 'al' and meth in ('put', 'fetch'):      # 主控以前存的照片挪过来；朋友圈图片这台自己下
+            return getattr(album.Album(HERE), meth)(*args)
+        if kind == 'see' and meth == 'album':              # 认相册里的一张（朋友圈照片）：只回文字
+            p = album.Album(HERE).file(args[0])
+            return see.look_data(open(p, 'rb').read(), args[1]) if p else {'none': True}
         if self.wx is None:
             raise wxport.NotReady('被控端上的微信还没准备好：' + self.why)
         wx = self.wx
@@ -520,8 +571,12 @@ class Agent:
         def say(text):
             self._send(app, {'t': 'say', 'id': d['id'], 'text': text})
         try:
-            args = L.decode(d.get('args') or [], take, self._message)
-            kw = L.decode(d.get('kw') or {}, take, self._message)
+            def have(sha, name, size):                  # 主控传回来的是这台传过去的文件：从留着的那份拿，不用再传
+                folder = os.path.join(rec['dir'], 'have', str(sha)[:12])
+                ins.append(folder)
+                return self.cache.take(sha, name, folder)
+            args = L.decode(d.get('args') or [], take, self._message, have)
+            kw = L.decode(d.get('kw') or {}, take, self._message, have)
             ret = {'t': 'ret', 'id': d['id'], 'ok': self.do(app, d['name'], args, kw, rec['dir'], say)}
         except L.Incomplete as e:                  # 文件只到了半截：忘掉这次，等它用同一个编号再传
             with app.lock:
@@ -584,6 +639,7 @@ class Agent:
         while self.exit_code is None:
             time.sleep(REPORT)
             self.report()
+            self.cache.tidy()
             for aid, app in list(self.apps.items()):
                 while app.done_in and app.done_in[0][0] < time.time() - 3600:
                     shutil.rmtree(app.done_in.pop(0)[1], ignore_errors=True)
@@ -606,7 +662,7 @@ class Agent:
                              proxy=None) as ws:
                     L.greet(ws, token, 'client', self.name, ver=version())
                     self.up_at = time.time()
-                    self.wire, self.hub, shown, wait = L.Wire(ws, zip=True), url, '', 1
+                    self.wire, self.hub, shown, wait = L.Wire(ws, zip=True, cache=self.cache), url, '', 1
                     threading.Thread(target=self._settle, name='settle', daemon=True).start()
                     i -= 1                         # 连得上的这个地址，下次先试它
                     log.info('已连上主控：%s', url)
@@ -684,6 +740,9 @@ def main():
     def open_wechat():
         import wxbot
         keep_logging()
+        sv = sensevoice()                          # 装了语音转文字：语音在这台转，只传文字给主控
+        if sv is not None:
+            wxbot.set_transcriber(lambda: sv.transcribe if sv.installed() else None)
         return wxbot.create_wechat(str(cfg.get('account') or ''))
 
     def check():

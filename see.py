@@ -39,6 +39,11 @@ def look(media, chat, shard, local_id, req, post=None):
     data = media.image_bytes(chat, shard, local_id)
     if not data:
         return {'none': True}
+    return look_data(data, req, post)
+
+
+def look_data(data, req, post=None):
+    """一张图片的内容交给模型，见 look。"""
     data, mime = shrink(data, int(req.get('side') or 768))
     url = 'data:%s;base64,%s' % (mime, base64.b64encode(data).decode())
     del data

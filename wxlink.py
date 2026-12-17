@@ -25,6 +25,7 @@ import secrets
 import shutil
 import struct
 import threading
+import time
 import zlib
 
 logging.getLogger('websockets').setLevel(logging.WARNING)      # 每次连上断开都记一行，太吵
@@ -124,15 +125,62 @@ class Tag:
         self.tag, self.value = tag, value
 
 
-def encode(x, files, hook=None):
-    """files：碰到的 File 放进来 [(编号, 路径, 大小)]；hook：特殊的对象交给它，返回 Tag，不认识返回 None。"""
+def sha_of(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+class Have:
+    """对面手上有的文件（2026-12-18 省流量）：被控端传给主控的文件，被控端自己留一份（几天）；
+    主控要把同一个文件传回去（比如转发原图）时只说指纹（$h），不再传一遍。对面说没有，就记下、整个再传。"""
+    KEEP = 2 * 86400
+
+    def __init__(self):
+        self.seen, self.gone = {}, set()
+        self._lock = threading.Lock()
+
+    def add(self, path):
+        with contextlib.suppress(OSError):
+            if os.path.getsize(path) >= MIN_HAVE:
+                with self._lock:
+                    self.seen[sha_of(path)] = time.time()
+
+    def miss(self, sha):
+        with self._lock:
+            self.gone.add(str(sha))
+
+    def known(self, path):
+        """这个文件对面有：返回指纹；没有返回 None。"""
+        try:
+            if os.path.getsize(path) < MIN_HAVE:
+                return None
+            sha = sha_of(path)
+        except OSError:
+            return None
+        with self._lock:
+            t = self.seen.get(sha)
+            return sha if t and time.time() - t < self.KEEP and sha not in self.gone else None
+
+
+MIN_HAVE = 8 * 1024                    # 小文件不值得
+
+
+def encode(x, files, hook=None, known=None):
+    """files：碰到的 File 放进来 [(编号, 路径, 大小)]；hook：特殊的对象交给它，返回 Tag，不认识返回 None。
+    known(路径)：对面已经有这个文件时返回指纹，只传指纹（$h）。"""
     if isinstance(x, Tag):
-        return {x.tag: encode(x.value, files, hook)}
+        return {x.tag: encode(x.value, files, hook, known)}
     if isinstance(x, File):
         path = str(x)
         size = os.path.getsize(path)
         if size > MAX_FILE:
             raise LinkError('文件太大，传不了：%s（%d MB）' % (os.path.basename(path), size >> 20))
+        sha = known(path) if known is not None else None
+        if sha:
+            return {'$h': [sha, os.path.basename(path), size]}
         fid = secrets.token_bytes(16)
         files.append((fid, path, size))
         return {'$f': [fid.hex(), os.path.basename(path), size]}
@@ -143,24 +191,24 @@ def encode(x, files, hook=None):
     if hook is not None:
         y = hook(x)
         if y is not None:
-            return encode(y, files, hook)
+            return encode(y, files, hook, known)
     if isinstance(x, dict):
         if all(isinstance(k, str) and not k.startswith('$') for k in x):
-            return {k: encode(v, files, hook) for k, v in x.items()}
-        return {'$d': [[encode(k, files, hook), encode(v, files, hook)] for k, v in x.items()]}
+            return {k: encode(v, files, hook, known) for k, v in x.items()}
+        return {'$d': [[encode(k, files, hook, known), encode(v, files, hook, known)] for k, v in x.items()]}
     if isinstance(x, tuple):
-        return {'$t': [encode(v, files, hook) for v in x]}
+        return {'$t': [encode(v, files, hook, known) for v in x]}
     if isinstance(x, (set, frozenset)):
-        return {'$s': [encode(v, files, hook) for v in x]}
+        return {'$s': [encode(v, files, hook, known) for v in x]}
     if isinstance(x, list):
-        return [encode(v, files, hook) for v in x]
+        return [encode(v, files, hook, known) for v in x]
     return str(x)
 
 
-def decode(x, take_file=None, hook=None):
-    """take_file(编号, 名字, 大小) → 本机路径；hook('$m' 这类标记, 内容) → 对象。"""
+def decode(x, take_file=None, hook=None, take_have=None):
+    """take_file(编号, 名字, 大小) → 本机路径；hook('$m' 这类标记, 内容) → 对象；take_have(指纹, 名字, 大小) → 本机路径。"""
     if isinstance(x, list):
-        return [decode(v, take_file, hook) for v in x]
+        return [decode(v, take_file, hook, take_have) for v in x]
     if not isinstance(x, dict):
         return x
     if len(x) == 1:
@@ -168,16 +216,64 @@ def decode(x, take_file=None, hook=None):
         if k == '$b':
             return base64.b64decode(v)
         if k == '$t':
-            return tuple(decode(i, take_file, hook) for i in v)
+            return tuple(decode(i, take_file, hook, take_have) for i in v)
         if k == '$s':
-            return {decode(i, take_file, hook) for i in v}
+            return {decode(i, take_file, hook, take_have) for i in v}
         if k == '$d':
-            return {decode(a, take_file, hook): decode(b, take_file, hook) for a, b in v}
+            return {decode(a, take_file, hook, take_have): decode(b, take_file, hook, take_have) for a, b in v}
         if k == '$f':
             return take_file(*v)
+        if k == '$h':
+            if take_have is None:
+                raise Incomplete('缺文件 %s' % v[0])
+            return take_have(*v)
         if k.startswith('$'):
-            return hook(k, decode(v, take_file, hook))
-    return {k: decode(v, take_file, hook) for k, v in x.items()}
+            return hook(k, decode(v, take_file, hook, take_have))
+    return {k: decode(v, take_file, hook, take_have) for k, v in x.items()}
+
+
+class Cache:
+    """被控端：传给主控的文件自己留一份（KEEP 秒、最多 LIMIT 字节），主控传回 $h 时从这里拿。"""
+    KEEP, LIMIT = 3 * 86400, 1024 ** 3
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def put(self, path):
+        with contextlib.suppress(OSError):
+            if not MIN_HAVE <= os.path.getsize(path) <= MAX_FILE:
+                return
+            dst = os.path.join(self.folder, sha_of(path))
+            if not os.path.exists(dst):
+                os.makedirs(self.folder, exist_ok=True)
+                shutil.copyfile(path, dst + '.part')
+                os.replace(dst + '.part', dst)
+            else:
+                os.utime(dst)
+
+    def take(self, sha, name, folder):
+        """有就复制一份到 folder/name；没有抛 Incomplete（主控会整个再传）。"""
+        src = os.path.join(self.folder, str(sha))
+        if not re.fullmatch(r'[0-9a-f]{64}', str(sha)) or not os.path.isfile(src):
+            raise Incomplete('缺文件 %s' % sha)
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', str(name)).strip(' .')[-150:] or 'file'
+        os.makedirs(folder, exist_ok=True)
+        dst = os.path.join(folder, name)
+        shutil.copyfile(src, dst)
+        return dst
+
+    def tidy(self):
+        try:
+            fs = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(self.folder) if e.is_file()]
+        except OSError:
+            return
+        fs.sort(reverse=True)
+        total = 0
+        for t, n, p in fs:
+            total += n
+            if time.time() - t > self.KEEP or total > self.LIMIT:
+                with contextlib.suppress(OSError):
+                    os.remove(p)
 
 
 # ---------------------------------------------------------------- 收发
@@ -244,8 +340,9 @@ def json_of(kind, body):
 class Wire:
     """一条连接的发送端，可以几个线程同时用。zip：大的 json 压缩了发（只有被控端发给主控用；主控总比被控端新，认得）。"""
 
-    def __init__(self, ws, zip=False):
-        self.ws, self.zip = ws, zip
+    def __init__(self, ws, zip=False, cache=None):
+        """cache：被控端的 Cache，传出去的文件留一份。"""
+        self.ws, self.zip, self.cache = ws, zip, cache
         self._lock = threading.Lock()
         self._later = None
 
@@ -270,9 +367,9 @@ class Wire:
         with self._lock:
             self.ws.send(data)
 
-    def send(self, app, obj, hook=None):
+    def send(self, app, obj, hook=None, known=None):
         files = []
-        body = json.dumps(encode(obj, files, hook), ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'replace')
+        body = json.dumps(encode(obj, files, hook, known), ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'replace')
         if len(body) > MAX_FRAME - 64:
             raise LinkError('一次要传的内容太多（%d MB）' % (len(body) >> 20))
         for fid, path, size in files:              # 文件先走，提到它的那条 json 后走
@@ -284,6 +381,8 @@ class Wire:
                         raise LinkError('文件传到一半变短了：%s' % os.path.basename(path))
                     left -= len(b)
                     self.raw(app + b'F' + fid + b)
+            if self.cache is not None:
+                self.cache.put(path)
         if self.zip and len(body) > ZIP_MIN:
             self.raw(app + ZIP + zlib.compress(body, 6))
         else:

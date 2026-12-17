@@ -23,7 +23,7 @@ import os
 import shutil
 
 ADAPTER_FILES = ('wxport.py', 'wxlink.py', 'wxutil.py', 'wxbot.py', 'dbfast.py', 'imgkey.py', 'wechat_accounts.py', 'record_opener.py',
-                 'drivers/base.py', 'cbexec.py', 'cbkeep.py', 'cbhost.py', 'cbtalk.py', 'cbmcp.py', 'office_tools.py')
+                 'drivers/base.py', 'cbexec.py', 'cbkeep.py', 'cbhost.py', 'cbtalk.py', 'cbmcp.py', 'office_tools.py', 'assistant/sensevoice.py')
 
 LIVE = {
     '身份': ('nickname', 'account', 'reader'),
@@ -43,9 +43,10 @@ READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get
         'search_contact', 'get_groups', 'get_group_members', 'get_messages', 'page', 'count_by_year', 'count_each',
         'own_moments', 'media')
 
-MEDIA = ('image', 'voice', 'file')
-ALBUM = ('keep', 'get')     # 日记相册放在被控端那台（client/album.py，2026-12-18 省流量）：keep 存一张、get 取一张看（可以只要缩略图）
-SEE = ('image',)            # 被控端自己认图（client/see.py）：图片在那台内存里解密、交给模型，只传回文字
+MEDIA = ('image', 'voice', 'file', 'voice_text')    # voice_text：在微信那台把语音转成文字（2026-12-18，被控端装了 SenseVoice 时）
+ALBUM = ('keep', 'get', 'put', 'fetch')   # 日记相册放在被控端那台（client/album.py，2026-12-18 省流量）：keep 从微信存一张、get 取一张看（可以只要缩略图）、
+#                                          put 收主控以前存的、fetch 自己下朋友圈图片
+SEE = ('image', 'album')    # 被控端自己认图（client/see.py）：图片在那台内存里解密、交给模型，只传回文字
 
 
 class NotReady(RuntimeError):
@@ -144,6 +145,21 @@ class Media:
             with contextlib.suppress(OSError):
                 os.remove(p[:-4] + '.silk')
         return p
+
+    def voice_text(self, chat, shard, local_id, folder):
+        """一条语音在这台转成文字（wxbot.set_transcriber 设的）；没装、没有这条返回 ''。"""
+        import wxbot
+        fn = wxbot._transcriber() if wxbot._transcriber else None
+        if fn is None:
+            return ''
+        p = self.voice(chat, shard, local_id, folder)
+        if not p:
+            return ''
+        try:
+            return fn(p) or ''
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(p)
 
     def file(self, chat, shard, local_id, folder):
         """聊天里的一个文件；微信没下载过、已经清掉的返回 None。"""

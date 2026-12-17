@@ -44,6 +44,7 @@ READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get
         'own_moments', 'media')
 
 MEDIA = ('image', 'voice', 'file')
+SEE = ('image',)            # 被控端自己认图（client/see.py）：图片在那台内存里解密、交给模型，只传回文字
 
 
 class NotReady(RuntimeError):
@@ -113,6 +114,28 @@ class Media:
                 return p
         return None
 
+    def image_bytes(self, chat, shard, local_id):
+        """一张图片的内容（原图 > 压缩版 > 缩略图），只在内存里解密，不写文件；没有返回 None。
+        微信 4.x 的 wxgf（HEVC）用 ffmpeg 走管道转成 jpg，也不落盘；没有 ffmpeg 返回 None。"""
+        m = self._m
+        row = m.db.get_message_row(chat, local_id, local_type=3, shard=shard)
+        if not row or row.get('local_type') != 3:
+            return None
+        md5 = m._img_md5(row)
+        files = m._image_files(chat, md5) if md5 else {}
+        for tier in ('original', 'mid', 'thumb'):
+            if tier not in files:
+                continue
+            try:
+                data = m.decrypt_image(files[tier][0])
+            except Exception:
+                continue
+            if data[:4] == b'wxgf':
+                data = _wxgf_jpg(m, data)
+            if data and (data[:3] == b'\xff\xd8\xff' or data[:4] == b'\x89PNG' or data[:3] == b'GIF'):
+                return data
+        return None
+
     def voice(self, chat, shard, local_id, folder):
         """一条语音，转成 wav；没有返回 None。"""
         p = self._m.download_voice(chat, local_id, save_dir=folder, shard=shard, to_wav=True)
@@ -124,6 +147,21 @@ class Media:
     def file(self, chat, shard, local_id, folder):
         """聊天里的一个文件；微信没下载过、已经清掉的返回 None。"""
         return self._m.download_file(chat, local_id, save_dir=folder, shard=shard)
+
+
+def _wxgf_jpg(m, data):
+    """wxgf 里的 HEVC 走 ffmpeg 的管道转成一张 jpg（不写临时文件）。"""
+    import subprocess
+    exe = m._ffmpeg_exe()
+    start = data.find(b'\x00\x00\x00\x01')
+    if not exe or start < 0:
+        return None
+    try:
+        r = subprocess.run([exe, '-v', 'error', '-f', 'hevc', '-i', 'pipe:0', '-frames:v', '1', '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1'],
+                           input=data[start:], capture_output=True, timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except Exception:
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout[:3] == b'\xff\xd8\xff' else None
 
 
 class Reader:

@@ -26,6 +26,7 @@ for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程
 
 import cbhost                 # noqa: E402
 import look                   # noqa: E402
+import see                    # noqa: E402
 import upgrade                # noqa: E402
 import web as webpage         # noqa: E402
 import wxlink as L            # noqa: E402
@@ -333,6 +334,8 @@ class Agent:
             return getattr(wx.reader, meth)(*args, **kw)
         if kind == 'md' and meth in wxport.MEDIA:
             return files_in(getattr(wx.reader.media(), meth)(*args, tmp))
+        if kind == 'see' and meth in wxport.SEE:                 # 自己认图：图片只在内存里，Key 不存，只回文字
+            return see.look(wx.reader.media(), *args)
         if kind == 'msg' and (meth in MSG_PLAIN or meth in MSG_FILES):
             m, args = args[0], args[1:]
             if meth in MSG_FILES and MSG_FILES[meth]:

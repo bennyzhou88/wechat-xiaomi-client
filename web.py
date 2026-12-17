@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""
+被控端电脑上的网页（2026-12-17）：只许这台电脑自己打开（127.0.0.1），默认端口 5800。
+
+* 网页本身（排版、按钮、脚本）第一次从主控取来，存在 webcache/ 里，以后直接用；主控换了新版或改了能看哪几页才重新取。
+* 点按钮、存设置时只传数据：经已经连着主控的那条线，压缩了来回（wxlink.pack）。
+* 密码由主控核对；主控没开、线断了、密码不对，一律只说「验证失败」。能看哪几页也由主控定。
+* 这里不存设置、聊天、Key，只存网页和看过的图片。
+"""
+import hashlib
+import html
+import http.cookies
+import http.server
+import json
+import logging
+import os
+import secrets
+import socketserver
+import threading
+import time
+import urllib.parse
+import zlib
+
+import wxlink as L
+
+log = logging.getLogger('web')
+
+PORT = 5800
+COOKIE = 'wbp'
+WAIT = 60                              # 等主控回答最多几秒
+MAX_BODY = 60 * 1024 * 1024
+MAX_PICS = 3000                        # 看过的图片最多存几张
+_PASS_HEADERS = ('content-type', 'content-disposition', 'x-wb-version', 'cache-control')
+
+
+def login_page(name, bad=False):
+    t = html.escape(name or '被控端')
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>微信小秘 · client</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
+            'display:flex;align-items:center;justify-content:center;height:100vh}form{background:#fff;padding:32px 36px;border-radius:12px;'
+            'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}small{color:#07c160;font-weight:500}'
+            'p{color:#888;font-size:13px;margin:6px 0 18px}input{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;'
+            'border:1px solid #ddd;border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;font-size:15px;border:0;'
+            'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}</style></head>'
+            '<body><form method="post" action="/__login"><h1>微信小秘 <small>client</small></h1><p>@T@</p>@BAD@'
+            '<input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">'
+            '<button type="submit">进入</button></form></body></html>'
+            ).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
+
+
+class Web:
+    def __init__(self, agent, folder, port=PORT):
+        self.agent, self.folder, self.port = agent, folder, int(port)
+        self._wait = {}
+        self._lock = threading.Lock()
+        self._server = None
+        os.makedirs(os.path.join(folder, 'pics'), exist_ok=True)
+
+    # ------------------------------------------------------------ 和主控说话
+    def ask(self, head, body=b'', timeout=WAIT):
+        """问主控 → (说明, 内容)；没连着、等不到 → None。"""
+        w = self.agent.wire
+        if w is None:
+            return None
+        rid = secrets.token_hex(8)
+        slot = [threading.Event(), None]
+        with self._lock:
+            self._wait[rid] = slot
+        try:
+            w.raw(L.ZERO + L.WEB + L.pack(dict(head, id=rid), body))
+            if not slot[0].wait(timeout):
+                return None
+            return slot[1]
+        except Exception:
+            return None
+        finally:
+            with self._lock:
+                self._wait.pop(rid, None)
+
+    def answer(self, data):
+        """连接收到主控的回答（agent._frame 交过来）。"""
+        try:
+            head, body = L.unpack(data)
+        except Exception:
+            return
+        with self._lock:
+            slot = self._wait.get(head.get('id'))
+        if slot is not None:
+            slot[1] = (head, body)
+            slot[0].set()
+
+    # ------------------------------------------------------------ 存着的网页
+    def _shell_path(self):
+        return os.path.join(self.folder, 'shell.bin')
+
+    def stamp(self):
+        try:
+            with open(os.path.join(self.folder, 'shell.json'), encoding='utf-8') as f:
+                return str(json.load(f).get('stamp') or '')
+        except (OSError, ValueError):
+            return ''
+
+    def keep_shell(self, stamp, body):
+        if not stamp or not body:
+            return
+        with open(self._shell_path() + '.tmp', 'wb') as f:
+            f.write(zlib.compress(bytes(body), 6))
+        os.replace(self._shell_path() + '.tmp', self._shell_path())
+        with open(os.path.join(self.folder, 'shell.json'), 'w', encoding='utf-8') as f:
+            json.dump({'stamp': stamp, 'at': time.time()}, f)
+
+    def shell(self):
+        try:
+            with open(self._shell_path(), 'rb') as f:
+                return zlib.decompress(f.read())
+        except (OSError, zlib.error):
+            return None
+
+    def _pic(self, path):
+        return os.path.join(self.folder, 'pics', hashlib.sha1(path.encode('utf-8')).hexdigest())
+
+    def pic(self, path):
+        p = self._pic(path)
+        try:
+            with open(p + '.json', encoding='utf-8') as f:
+                ctype = json.load(f)['type']
+            with open(p, 'rb') as f:
+                return ctype, f.read()
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def keep_pic(self, path, ctype, body):
+        p = self._pic(path)
+        try:
+            with open(p, 'wb') as f:
+                f.write(body)
+            with open(p + '.json', 'w', encoding='utf-8') as f:
+                json.dump({'type': ctype}, f)
+            d = os.path.join(self.folder, 'pics')
+            names = [n for n in os.listdir(d) if not n.endswith('.json')]
+            if len(names) > MAX_PICS:              # 太多了：删最早的一半
+                names.sort(key=lambda n: os.path.getmtime(os.path.join(d, n)))
+                for n in names[:len(names) // 2]:
+                    for x in (n, n + '.json'):
+                        try:
+                            os.remove(os.path.join(d, x))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ 开关
+    def start(self):
+        if self.port <= 0:
+            return False
+        web = self
+
+        class Handler(_Handler):
+            pass
+        Handler.web = web
+        try:
+            self._server = _Server(('127.0.0.1', self.port), Handler)
+        except OSError as e:
+            log.warning('本机网页没开起来（端口 %s）：%s', self.port, e)
+            return False
+        threading.Thread(target=self._server.serve_forever, name='web', daemon=True).start()
+        log.info('本机网页：http://127.0.0.1:%s/', self.port)
+        return True
+
+    def stop(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server = None
+
+
+class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    web = None
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self._go()
+
+    def do_POST(self):
+        self._go()
+
+    def do_PUT(self):
+        self._go()
+
+    def do_DELETE(self):
+        self._go()
+
+    def _token(self):
+        try:
+            c = http.cookies.SimpleCookie(self.headers.get('Cookie', ''))
+            return c[COOKIE].value if COOKIE in c else ''
+        except http.cookies.CookieError:
+            return ''
+
+    def _send(self, status, body, ctype='text/html; charset=utf-8', headers=None):
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _login(self, bad, clear=False):
+        h = {'Cache-Control': 'no-store'}
+        if clear:
+            h['Set-Cookie'] = '%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict' % COOKIE
+        self._send(200, login_page(getattr(self.web.agent, 'name', ''), bad), headers=h)
+
+    def _body(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        if n > MAX_BODY:
+            raise ValueError('太大')
+        return self.rfile.read(n) if n > 0 else b''
+
+    def _go(self):
+        web = self.web
+        path = self.path
+        bare = urllib.parse.urlsplit(path).path
+        token = self._token()
+        try:
+            body = self._body()
+        except ValueError:
+            return self._send(413, b'too large', 'text/plain')
+        if bare == '/favicon.ico':
+            return self._send(204, b'')
+        if bare == '/__login' and self.command == 'POST':
+            pw = (urllib.parse.parse_qs(body.decode('utf-8', 'replace')).get('password') or [''])[0]
+            r = web.ask({'op': 'login', 'password': pw, 'stamp': web.stamp()}) if pw else None
+            if not r or not r[0].get('ok') or not r[0].get('token'):
+                return self._login(True, clear=True)
+            web.keep_shell(r[0].get('stamp'), r[1])
+            self.send_response(303)
+            self.send_header('Location', '/')
+            self.send_header('Set-Cookie', '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, r[0]['token']))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if bare == '/__logout':
+            if token:
+                web.ask({'op': 'logout', 'token': token}, timeout=5)
+            return self._login(False, clear=True)
+        if bare == '/' and self.command == 'GET':
+            if not token:
+                return self._login(False)
+            r = web.ask({'op': 'open', 'token': token, 'stamp': web.stamp()})
+            if not r or not r[0].get('ok'):
+                return self._login(True, clear=True)
+            web.keep_shell(r[0].get('stamp'), r[1])
+            page = web.shell()
+            if page is None:
+                return self._login(True, clear=True)
+            return self._send(200, page, headers={'Cache-Control': 'no-store'})
+        # 其余的都是数据：原样问主控
+        if not token:
+            return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
+        if self.command == 'GET':
+            got = web.pic(path)
+            if got is not None:
+                return self._send(200, got[1], got[0], {'Cache-Control': 'max-age=86400'})
+        r = web.ask({'op': 'req', 'token': token, 'method': self.command, 'path': path,
+                     'ctype': self.headers.get('Content-Type') or '', 'accept': self.headers.get('Accept') or ''}, body)
+        if r is None or r[0].get('auth'):
+            return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
+        head, data = r
+        hs = {k: v for k, v in (head.get('headers') or {}).items() if k.lower() in _PASS_HEADERS and k.lower() != 'content-type'}
+        ctype = (head.get('headers') or {}).get('Content-Type') or 'application/octet-stream'
+        status = int(head.get('status') or 502)
+        if self.command == 'GET' and status == 200 and ctype.startswith('image/'):
+            web.keep_pic(path, ctype, data)
+        return self._send(status, data, ctype, hs)

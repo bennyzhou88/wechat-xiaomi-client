@@ -9,6 +9,8 @@
   hub 只看 app 编号转发，不看内容。
 * 调用按编号去重：连接断了重连后会把没等到结果的调用再问一遍，被控端做过的不会再做一次（不会重复发消息）。
 * 收到的微信消息带序号，主控确认过才从被控端删掉，断线期间的会补上。
+* 被控端本机网页（2026-12-17）：app 编号 = ZERO、种类 P，内容 = pack() 压缩过的一段说明 + 原样的内容；
+  被控端问、hub 答，按 id 对上。只传数据，网页本身存在被控端那台。
 """
 import base64
 import contextlib
@@ -21,7 +23,9 @@ import queue
 import re
 import secrets
 import shutil
+import struct
 import threading
+import zlib
 
 logging.getLogger('websockets').setLevel(logging.WARNING)      # 每次连上断开都记一行，太吵
 
@@ -272,6 +276,28 @@ class Wire:
                     left -= len(b)
                     self.raw(app + b'F' + fid + b)
         self.raw(app + b'J' + body)
+
+
+WEB = b'P'                             # 被控端本机网页的问和答（app 编号 = ZERO）
+
+
+def pack(head, body=b''):
+    """一段 json 说明 + 原样的内容，一起压缩。"""
+    h = json.dumps(head, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'replace')
+    return zlib.compress(struct.pack('>I', len(h)) + h + bytes(body or b''), 6)
+
+
+def unpack(data):
+    """pack 的反面 → (说明, 内容)。解开后超过 MAX_FRAME 的不要（防压缩炸弹）。"""
+    d = zlib.decompressobj()
+    raw = d.decompress(bytes(data), MAX_FRAME)
+    if d.unconsumed_tail or len(raw) < 4:
+        raise LinkError('收到看不懂的内容')
+    n = struct.unpack('>I', raw[:4])[0]
+    head = json.loads(raw[4:4 + n].decode('utf-8'))
+    if not isinstance(head, dict):
+        raise LinkError('收到看不懂的内容')
+    return head, raw[4 + n:]
 
 
 def split(frame):

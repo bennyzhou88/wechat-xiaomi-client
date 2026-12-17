@@ -27,6 +27,7 @@ for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程
 import cbhost                 # noqa: E402
 import look                   # noqa: E402
 import upgrade                # noqa: E402
+import web as webpage         # noqa: E402
 import wxlink as L            # noqa: E402
 import wxport                 # noqa: E402
 
@@ -163,6 +164,7 @@ class Agent:
         self.last_in = self.last_out = 0
         self.apps = {}
         self.wire = None
+        self.web = None                            # 这台电脑上的网页（web.py），回答经这里交给它
         self.up_at = 0                             # 什么时候连上主控的
         self.hub = ''
         self._lock = threading.RLock()
@@ -503,6 +505,10 @@ class Agent:
 
     def _frame(self, frame):
         aid, kind, body = L.split(frame)
+        if aid == L.ZERO:                          # 不属于哪个 app：主控答本机网页的
+            if kind == L.WEB and self.web is not None:
+                self.web.answer(body)
+            return
         app = self.apps.get(aid)
         if app is None:
             app = self.apps[aid] = App(aid, self.folder)
@@ -624,7 +630,8 @@ def setup_logging():
 
 def load_config():
     """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢、
-    allow_tools 专家还能用哪些工具、allow_update 写 false 就不许主控更新这里的程序、allow_look 写 false 就不许主控看文件和屏幕、codebuddy 命令的位置、workbuddy_home（后几个一般不用写）。"""
+    allow_tools 专家还能用哪些工具、allow_update 写 false 就不许主控更新这里的程序、allow_look 写 false 就不许主控看文件和屏幕、
+    web_port 这台电脑上的网页用哪个端口（默认 5800，写 0 = 不开）、codebuddy 命令的位置、workbuddy_home（后几个一般不用写）。"""
     with open(os.path.join(HERE, 'config.json'), encoding='utf-8-sig') as f:
         return json.load(f)
 
@@ -654,6 +661,8 @@ def main():
               os.path.join(HERE, 'temp'), open_wechat, host, Accounts(os.path.join(HERE, 'config.json')),
               Updater(HERE, token, cfg.get('allow_update') is not False, check))
     a.allow_look = cfg.get('allow_look') is not False
+    a.web = webpage.Web(a, os.path.join(HERE, 'webcache'), cfg.get('web_port', webpage.PORT) or 0)
+    a.web.start()
     try:
         code = a.run(urls, token)
     except KeyboardInterrupt:

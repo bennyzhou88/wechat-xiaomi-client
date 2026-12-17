@@ -24,6 +24,7 @@ for _p in (HERE, os.path.dirname(HERE)):           # 开发时 client/ 在主程
         sys.path.insert(0, _p)
         break
 
+import album                  # noqa: E402
 import cbhost                 # noqa: E402
 import look                   # noqa: E402
 import see                    # noqa: E402
@@ -315,6 +316,9 @@ class Agent:
             if meth in ('run', 'kit'):
                 got['files'] = [(rel, ms, L.File(p)) for rel, ms, p in got['files'] if readable(p)]
             return got
+        if kind == 'al' and meth == 'get':                 # 看相册里的照片：不用等微信
+            p = album.Album(HERE).get(*args)
+            return L.File(p) if p else None
         if self.wx is None:
             raise wxport.NotReady('被控端上的微信还没准备好：' + self.why)
         wx = self.wx
@@ -332,6 +336,8 @@ class Agent:
             return getattr(wx, meth)(*args, **kw)
         if kind == 'rd' and meth in set(wxport.READ) - NOT_CALLABLE:
             return getattr(wx.reader, meth)(*args, **kw)
+        if kind == 'al' and meth == 'keep':                # 日记相册存在这台，不传给主控
+            return album.Album(HERE).keep(wx.reader.media(), *args, tmp)
         if kind == 'md' and meth in wxport.MEDIA:
             return files_in(getattr(wx.reader.media(), meth)(*args, tmp))
         if kind == 'see' and meth in wxport.SEE:                 # 自己认图：图片只在内存里，Key 不存，只回文字

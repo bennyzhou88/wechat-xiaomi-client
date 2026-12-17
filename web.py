@@ -203,6 +203,23 @@ class Web:
             self._server = None
 
 
+_TYPES = {'.jpg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp'}
+
+
+def local_photo(path, here=None):
+    """/diary_photo?p=client:名字：照片在这台的相册里（album.py）。不是这种的返回 None（照旧问主控）。"""
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+    p = (q.get('p') or [''])[0]
+    if not p.startswith('client:'):
+        return None
+    import album
+    f = album.Album(here or os.path.dirname(os.path.abspath(__file__))).get(p[7:], bool(q.get('s')))
+    if not f:
+        return (404, b'', 'text/plain')
+    with open(f, 'rb') as fh:
+        return (200, fh.read(), _TYPES.get(os.path.splitext(f)[1].lower(), 'application/octet-stream'))
+
+
 class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = False
@@ -337,6 +354,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         # 其余的都是数据：原样问主控
         if not token:
             return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
+        if self.command == 'GET' and bare == '/diary_photo':        # 日记照片存在这台的：直接读，不经过主控
+            got = local_photo(path)
+            if got is not None:
+                return self._send(*got) if got[0] != 200 else self._send(200, got[1], got[2], {'Cache-Control': 'max-age=86400'})
         if self.command == 'GET':
             got = web.pic(path)
             if got is not None:

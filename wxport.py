@@ -44,6 +44,7 @@ READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get
         'own_moments', 'media')
 
 MEDIA = ('image', 'voice', 'file')
+ALBUM = ('keep', 'get')     # 日记相册放在被控端那台（client/album.py，2026-12-18 省流量）：keep 存一张、get 取一张看（可以只要缩略图）
 SEE = ('image',)            # 被控端自己认图（client/see.py）：图片在那台内存里解密、交给模型，只传回文字
 
 

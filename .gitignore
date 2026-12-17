@@ -6,6 +6,7 @@ temp/
 work/
 update/
 webcache/
+album/
 requirements.installed.txt
 *.wbkey
 secure.bin

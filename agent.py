@@ -165,6 +165,8 @@ class Agent:
         self.apps = {}
         self.wire = None
         self.web = None                            # 这台电脑上的网页（web.py），回答经这里交给它
+        self.secure = None                         # Client S（secure.py 的 Secure）：开着才有
+        self.vault_state = ''                      # 主控上的保险箱：opened / open / made / none / 钥匙不对……
         self.up_at = 0                             # 什么时候连上主控的
         self.hub = ''
         self._lock = threading.RLock()
@@ -193,6 +195,28 @@ class Agent:
                     self.report()
                 time.sleep(every)
 
+    def my_key(self):
+        """Client S：这台登录的微信对得上才给钥匙（第一次就绑上它）。"""
+        if self.secure is None or self.wx is None:
+            return None
+        a = getattr(self.wx, 'account', None)
+        return self.secure.key_for(getattr(a, 'wxid', '') if a is not None else '')
+
+    def vault_loop(self, every=60):
+        """Client S：连着主控时每分钟交一次钥匙；不交了，主控几分钟后就锁回去。"""
+        import secure
+        while True:
+            try:
+                key = self.my_key()
+                if key is None:
+                    self.vault_state = 'wechat' if self.wx is not None else ''
+                elif self.wire is not None:
+                    r = secure.hand_over(lambda h: self.web.ask(h, timeout=30), key)
+                    self.vault_state = (r.get('state') if r.get('ok') else r.get('why') or 'bad') if r else ''
+            except Exception as e:
+                log.warning('交钥匙出错：%s', e)
+            time.sleep(every if self.vault_state in ('open', 'opened', 'made', 'none') else 10)
+
     def status(self):
         a = getattr(self.wx, 'account', None)
         acc = {}
@@ -204,7 +228,7 @@ class Agent:
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
-                'codebuddy': bool(self.experts and self.experts.exe()),
+                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None,
                 'update': self.updater.view() if self.updater else None}
 
     def report(self):
@@ -662,6 +686,10 @@ def main():
               Updater(HERE, token, cfg.get('allow_update') is not False, check))
     a.allow_look = cfg.get('allow_look') is not False
     a.web = webpage.Web(a, os.path.join(HERE, 'webcache'), cfg.get('web_port', webpage.PORT) or 0)
+    if cfg.get('secure'):                          # Client S：钥匙只在这台，连着主控、微信对得上才交
+        import secure
+        a.secure = secure.Secure(HERE)
+        threading.Thread(target=a.vault_loop, name='vault', daemon=True).start()
     a.web.start()
     try:
         code = a.run(urls, token)

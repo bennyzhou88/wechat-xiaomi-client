@@ -33,19 +33,24 @@ MAX_PICS = 3000                        # 看过的图片最多存几张
 _PASS_HEADERS = ('content-type', 'content-disposition', 'x-wb-version', 'cache-control')
 
 
-def login_page(name, bad=False):
+def login_page(name, bad=False, secure=False, why=''):
     t = html.escape(name or '被控端')
+    tag = 'client S · 保密' if secure else 'client'
+    if secure:
+        t += '<br><span style="color:#b26a00">保密：你的数据在主控上是加密存放的，钥匙只在这台电脑上；这台电脑登录了绑定的微信才能打开。</span>'
+    if why:
+        t += '<br><span style="color:#d93025">' + html.escape(why) + '</span>'
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>微信小秘 · client</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
+            '<title>微信小秘 · @TAG@</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
             'display:flex;align-items:center;justify-content:center;height:100vh}form{background:#fff;padding:32px 36px;border-radius:12px;'
             'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}small{color:#07c160;font-weight:500}'
             'p{color:#888;font-size:13px;margin:6px 0 18px}input{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;'
             'border:1px solid #ddd;border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;font-size:15px;border:0;'
             'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}</style></head>'
-            '<body><form method="post" action="/__login"><h1>微信小秘 <small>client</small></h1><p>@T@</p>@BAD@'
+            '<body><form method="post" action="/__login"><h1>微信小秘 <small>@TAG@</small></h1><p>@T@</p>@BAD@'
             '<input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">'
             '<button type="submit">进入</button></form></body></html>'
-            ).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
+            ).replace('@TAG@', tag).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
 
 
 class Web:
@@ -218,7 +223,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         h = {'Cache-Control': 'no-store'}
         if clear:
             h['Set-Cookie'] = '%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict' % COOKIE
-        self._send(200, login_page(getattr(self.web.agent, 'name', ''), bad), headers=h)
+        a = self.web.agent
+        sec = getattr(a, 'secure', None) is not None
+        why = ''
+        if sec and a.my_key() is None:
+            why = '这台电脑没有登录绑定的微信' if a.wx is not None else '这台电脑的微信还没登录好'
+        self._send(200, login_page(getattr(a, 'name', ''), bad or bool(why), sec, why), headers=h)
+
+    def _wechat_ok(self):
+        """Client S：这台电脑登录的是绑定的微信才放行。"""
+        a = self.web.agent
+        return getattr(a, 'secure', None) is None or a.my_key() is not None
 
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
@@ -237,6 +252,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send(413, b'too large', 'text/plain')
         if bare == '/favicon.ico':
             return self._send(204, b'')
+        if not self._wechat_ok():
+            if bare in ('/', '/__login', '/__logout'):
+                return self._login(True, clear=True)
+            return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
         if bare == '/__login' and self.command == 'POST':
             pw = (urllib.parse.parse_qs(body.decode('utf-8', 'replace')).get('password') or [''])[0]
             r = web.ask({'op': 'login', 'password': pw, 'stamp': web.stamp()}) if pw else None
@@ -263,6 +282,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             page = web.shell()
             if page is None:
                 return self._login(True, clear=True)
+            if getattr(web.agent, 'secure', None) is not None:     # 左上角写明是保密的
+                page = page.replace('>client</small>'.encode(), '>client S · 保密</small>'.encode(), 1)
             return self._send(200, page, headers={'Cache-Control': 'no-store'})
         # 其余的都是数据：原样问主控
         if not token:

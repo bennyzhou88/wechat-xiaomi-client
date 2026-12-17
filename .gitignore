@@ -8,3 +8,6 @@ update/
 webcache/
 requirements.installed.txt
 *.wbkey
+secure.bin
+secure.bin.tmp
+*.wbs

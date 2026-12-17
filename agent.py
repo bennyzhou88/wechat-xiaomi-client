@@ -600,7 +600,7 @@ class Agent:
                              proxy=None) as ws:
                     L.greet(ws, token, 'client', self.name, ver=version())
                     self.up_at = time.time()
-                    self.wire, self.hub, shown, wait = L.Wire(ws), url, '', 1
+                    self.wire, self.hub, shown, wait = L.Wire(ws, zip=True), url, '', 1
                     threading.Thread(target=self._settle, name='settle', daemon=True).start()
                     i -= 1                         # 连得上的这个地址，下次先试它
                     log.info('已连上主控：%s', url)

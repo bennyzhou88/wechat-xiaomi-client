@@ -232,11 +232,20 @@ class Inbox:
                 os.remove(self._part(fid))
 
 
-class Wire:
-    """一条连接的发送端，可以几个线程同时用。"""
+ZIP = b'Z'                             # 压缩过的 J（被控端回的大答复，2026-12-18：跨网传十几 MB 的聊天记录要好几十秒，连接被当成断了）
+ZIP_MIN = 16 * 1024
 
-    def __init__(self, ws):
-        self.ws = ws
+
+def json_of(kind, body):
+    """J / Z 帧的内容 → json 的字节。"""
+    return zlib.decompress(bytes(body)) if kind == ZIP else bytes(body)
+
+
+class Wire:
+    """一条连接的发送端，可以几个线程同时用。zip：大的 json 压缩了发（只有被控端发给主控用；主控总比被控端新，认得）。"""
+
+    def __init__(self, ws, zip=False):
+        self.ws, self.zip = ws, zip
         self._lock = threading.Lock()
         self._later = None
 
@@ -275,7 +284,10 @@ class Wire:
                         raise LinkError('文件传到一半变短了：%s' % os.path.basename(path))
                     left -= len(b)
                     self.raw(app + b'F' + fid + b)
-        self.raw(app + b'J' + body)
+        if self.zip and len(body) > ZIP_MIN:
+            self.raw(app + ZIP + zlib.compress(body, 6))
+        else:
+            self.raw(app + b'J' + body)
 
 
 WEB = b'P'                             # 被控端本机网页的问和答（app 编号 = ZERO）

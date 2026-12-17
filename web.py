@@ -49,8 +49,33 @@ def login_page(name, bad=False, secure=False, why=''):
             'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}</style></head>'
             '<body><form method="post" action="/__login"><h1>微信小秘 <small>@TAG@</small></h1><p>@T@</p>@BAD@'
             '<input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">'
-            '<button type="submit">进入</button></form></body></html>'
+            '<button type="submit">进入</button><p style="margin:14px 0 0;text-align:center"><a href="/__wechat" style="color:#07c160">选这台电脑上的微信</a></p></form></body></html>'
             ).replace('@TAG@', tag).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
+
+
+def wechat_page(got, note=''):
+    """「选这台电脑上的微信」：这台开着的几个微信，点一个就用它（被控端会重启一下）。"""
+    rows = ''
+    for a in (got or {}).get('accounts') or []:
+        name = html.escape(str(a.get('nickname') or a.get('label') or a.get('account') or ''))
+        acc = html.escape(str(a.get('account') or ''), quote=True)
+        on = a.get('selected')
+        rows += ('<form method="post" action="/__wechat" style="display:flex;align-items:center;justify-content:space-between;'
+                 'border:1px solid #eee;border-radius:8px;padding:10px 12px;margin-bottom:8px"><span>%s%s</span>'
+                 '<input type="hidden" name="account" value="%s">%s</form>'
+                 % (name, ' <small>（正在用）</small>' if on else '', acc,
+                    '' if on else '<button type="submit" style="width:auto;padding:6px 14px">用这个</button>'))
+    if not rows:
+        rows = '<p>这台电脑上没找到开着的微信：先打开微信、登录好，再刷新这一页。</p>'
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>选微信 · 微信小秘</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
+            'display:flex;align-items:center;justify-content:center;min-height:100vh}.box{background:#fff;padding:28px 32px;border-radius:12px;'
+            'box-shadow:0 4px 24px rgba(0,0,0,.08);width:380px}h1{font-size:20px;margin:0 0 6px}p{color:#888;font-size:13px}'
+            'button{border:0;border-radius:8px;background:#07c160;color:#fff;cursor:pointer;font-size:14px}small{color:#07c160}'
+            '.note{color:#07c160;font-size:14px}</style></head><body><div class="box"><h1>选这台电脑上的微信</h1>'
+            '<p>这台电脑开着几个微信时，选一个给微信小秘用。选了以后这边的程序会重启一下，十几秒后再刷新。</p>@NOTE@@ROWS@'
+            '<p style="text-align:center;margin-top:16px"><a href="/" style="color:#07c160">回去</a></p></div></body></html>'
+            ).replace('@NOTE@', '<div class="note">%s</div>' % html.escape(note) if note else '').replace('@ROWS@', rows).encode('utf-8')
 
 
 class Web:
@@ -235,6 +260,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         a = self.web.agent
         return getattr(a, 'secure', None) is None or a.my_key() is not None
 
+    def _wechat(self, body):
+        a = self.web.agent
+        acc = getattr(a, 'accounts', None)
+        if acc is None:
+            return self._send(404, b'')
+        note = ''
+        if self.command == 'POST':
+            want = (urllib.parse.parse_qs(body.decode('utf-8', 'replace')).get('account') or [''])[0].strip()
+            names = [str(x.get('account') or '') for x in (acc.list().get('accounts') or [])]
+            if want and want in names:           # 只许选这台真开着的
+                acc.choose(want)
+                log.info('这台电脑上的人自己选了微信')
+                a.restart()
+                note = '好了，正在换，十几秒后刷新这一页看看'
+            else:
+                note = '没找到这个微信，刷新再选'
+        try:
+            got = acc.list()
+        except Exception as e:
+            got, note = {}, note or '读不到这台的微信：%s' % e
+        return self._send(200, wechat_page(got, note), headers={'Cache-Control': 'no-store'})
+
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
         if n > MAX_BODY:
@@ -252,6 +299,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send(413, b'too large', 'text/plain')
         if bare == '/favicon.ico':
             return self._send(204, b'')
+        if bare == '/__wechat':                  # 选这台的微信：只有坐在这台前才打得开（127.0.0.1），不用登录（没选好就登录不了）
+            return self._wechat(body)
         if not self._wechat_ok():
             if bare in ('/', '/__login', '/__logout'):
                 return self._login(True, clear=True)

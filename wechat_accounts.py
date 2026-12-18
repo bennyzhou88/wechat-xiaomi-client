@@ -359,6 +359,52 @@ def image_seed(db):
         return seed
 
 
+_templates = {}                      # {账号目录: (什么时候找的, [缩略图])}
+_templates_lock = threading.Lock()
+
+
+def _new_templates(self, limit=32, keep=16):
+    """最近的几张缩略图：从最新的月份往前找，够了就停，一小时只找一次（原来每次把十几万张全列出来比时间）。"""
+    import glob
+    with _templates_lock:
+        at, got = _templates.get(self.db.account_dir, (0, []))
+        if time.time() - at > 3600:
+            months = glob.glob(os.path.join(glob.escape(self.db.account_dir), 'msg', 'attach', '*', '*', 'Img'))
+            months.sort(key=lambda p: os.path.basename(os.path.dirname(p)), reverse=True)
+            got = []
+            for d in months:
+                got += glob.glob(os.path.join(glob.escape(d), '*_t.dat'))
+                if len(got) >= max(limit, keep):
+                    break
+            _templates[self.db.account_dir] = (time.time(), got)
+        return got[:keep]
+
+
+def _install_image_files(M):
+    """找一张图的几档副本：直接去每个月的 Img 里看有没有这个名字，不把这个聊天的附件全列一遍。"""
+    walk = M._image_files
+
+    def image_files(self, user, md5):
+        base = os.path.join(self.db.account_dir, 'msg', 'attach', self._chat_md5(user))
+        out = {}
+        try:
+            months = sorted(os.listdir(base), reverse=True)
+        except OSError:
+            return {}
+        for month in months:
+            for tier, tail in (('original', '_h.dat'), ('mid', '.dat'), ('thumb', '_t.dat')):
+                p = os.path.join(base, month, 'Img', md5 + tail)
+                if tier not in out:
+                    try:
+                        out[tier] = (p, os.path.getsize(p))
+                    except OSError:
+                        pass
+            if out:
+                return out
+        return walk(self, user, md5)               # 没在老地方：照原来的办法全找一遍
+    M._image_files = image_files
+
+
 def _install_image_key():
     """解图片：密钥只用存着的和算出来的，找不到也不扫内存。"""
     from wechatauto.media import MediaDownloader as M
@@ -377,6 +423,17 @@ def _install_image_key():
         return orig(self, probe)
     derive._wechatbot_cached = True
     M._derive_cfg_key = derive
+
+    def install_xor(self, probe=None):
+        """异或值：种子的低字节。这张图的钥匙对不上（搬过家的旧图）也用它，不为了它去翻缩略图（2026-12-19）。"""
+        if self._xor_key is None:
+            got, seed = self._derive_cfg_key(probe), getattr(self.db, 'cfg_dword', None)
+            x = got[1] if got else seed & 0xFF if seed else self._get_xor_key(self._collect_templates())
+            self._xor_key = 0x88 if x is None else x
+        return self._xor_key
+    M._install_xor_key = install_xor
+    M._collect_templates = _new_templates
+    _install_image_files(M)
     M._scan_aes_key = _nothing
     if hasattr(M, '_scan_cfg_dword'):
         M._scan_cfg_dword = _nothing

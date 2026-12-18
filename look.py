@@ -232,6 +232,20 @@ def _children():
     return '；'.join(rows[:20]) or '没有'
 
 
+def _hungry():
+    """最占内存的几个程序（同名的加在一起）。"""
+    import psutil
+    got = {}
+    for p in psutil.process_iter(['name', 'memory_info']):
+        with contextlib.suppress(psutil.Error, AttributeError):
+            n = p.info['name'] or '?'
+            a = got.setdefault(n, [0, 0])
+            a[0] += p.info['memory_info'].rss
+            a[1] += 1
+    rows = sorted(got.items(), key=lambda x: -x[1][0])[:8]
+    return '；'.join('%s %.1f GB%s' % (n, b / 2 ** 30, '（%d 个）' % k if k > 1 else '') for n, (b, k) in rows) or '查不到'
+
+
 def _codebuddy(exe):
     """命令行 CodeBuddy 的版本：看它旁边安装包里写的，不用启动它。"""
     if not exe:
@@ -291,6 +305,7 @@ def report(agent, here=None):
     put('电脑', '最前面的窗口', _front)
     mem, disk = psutil.virtual_memory(), shutil.disk_usage(here)
     put('电脑', '占用', lambda: 'CPU %d%%，内存 %d%%（还剩 %.1f GB），硬盘还剩 %.0f GB' % (psutil.cpu_percent(0.5), mem.percent, mem.available / 2 ** 30, disk.free / 2 ** 30))
+    put('电脑', '最占内存的', lambda: '共 %.0f GB；%s' % (mem.total / 2 ** 30, _hungry()))
     put('电脑', '开机自动运行', _startup)
     put('电脑', '依赖', _packages)
     if agent.experts:

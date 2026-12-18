@@ -491,7 +491,11 @@ class Agent:
                 with contextlib.suppress(Exception):
                     w.ws.close()
             return
-        upgrade.mark(u.here, 'ok')
+        try:
+            upgrade.mark(u.here, 'ok')
+        except OSError as e:                       # 没记上：5 分钟后 run.py 会当成没连上、换回去，日志里要看得到
+            log.warning('新版能用，但没记上「换好了」：%s', e)
+            return
         log.info('更新好了：%s', version())
         self.report()
 

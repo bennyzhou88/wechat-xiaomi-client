@@ -45,10 +45,23 @@ def _dir(here, *more):
     return os.path.join(here, 'update', *more)
 
 
+def _again(fn):
+    """Windows 上别的线程、杀毒软件正开着这个文件时会被拒绝：等一下再试。"""
+    for i in range(20):
+        try:
+            return fn()
+        except PermissionError:
+            if i == 19:
+                raise
+            time.sleep(0.1)
+
+
 def read(here):
-    try:
+    def get():
         with open(_dir(here, 'job.json'), encoding='utf-8') as f:
-            d = json.load(f)
+            return json.load(f)
+    try:
+        d = _again(get)
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -59,7 +72,7 @@ def write(here, job):
     tmp = _dir(here, 'job.json.tmp')
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(job, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, _dir(here, 'job.json'))
+    _again(lambda: os.replace(tmp, _dir(here, 'job.json')))
 
 
 def _put(src, dst):

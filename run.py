@@ -96,15 +96,25 @@ def setup():
     os.replace(tmp, CONFIG)
 
 
+def secure():
+    try:
+        with open(CONFIG, encoding='utf-8-sig') as f:
+            return json.load(f).get('secure') is True
+    except (OSError, ValueError):
+        return False
+
+
 def main():
     if os.name == 'nt':
-        ctypes.windll.kernel32.SetConsoleTitleW('微信小秘 · 被控端')
+        ctypes.windll.kernel32.SetConsoleTitleW('微小秘')
     os.chdir(HERE)
     if not ready():
         return 1
     if '--code' in sys.argv:                       # 换主控、换了口令：重新填连接码
         os.path.exists(CONFIG) and os.replace(CONFIG, CONFIG + '.bak')
     setup()
+    if os.name == 'nt' and secure():               # 保密版：窗口名字也写微小秘S
+        ctypes.windll.kernel32.SetConsoleTitleW('微小秘S')
     print('\n被控端在运行，这个窗口不要关（可以最小化）。', flush=True)
     quick = 0
     while True:

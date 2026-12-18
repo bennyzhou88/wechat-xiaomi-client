@@ -386,12 +386,14 @@ def _install_image_files(M):
 
     def image_files(self, user, md5):
         base = os.path.join(self.db.account_dir, 'msg', 'attach', self._chat_md5(user))
-        out = {}
+        out, normal = {}, False
         try:
             months = sorted(os.listdir(base), reverse=True)
         except OSError:
             return {}
         for month in months:
+            if re.fullmatch(r'\d{4}-\d{2}', month):
+                normal = True
             for tier, tail in (('original', '_h.dat'), ('mid', '.dat'), ('thumb', '_t.dat')):
                 p = os.path.join(base, month, 'Img', md5 + tail)
                 if tier not in out:
@@ -401,7 +403,8 @@ def _install_image_files(M):
                         pass
             if out:
                 return out
-        return walk(self, user, md5)               # 没在老地方：照原来的办法全找一遍
+        # 这个聊天的附件是按月份放的：没有就是没有，不再全翻一遍（一张没有的旧图要翻好几秒）
+        return {} if normal else walk(self, user, md5)
     M._image_files = image_files
 
 

@@ -101,12 +101,13 @@ class Media:
         return self
 
     def image(self, chat, shard, local_id, folder):
-        """一张图片（大图优先）；没有返回 None。"""
+        """一张图片（大图优先）；没有返回 None，原因在 self.why。"""
+        self.why = '电脑上没有这张图的文件'
         for kw in ({'tier': 'full'}, {}):
             try:
                 p = self._m.download_image(chat, local_id, save_dir=folder, shard=shard, **kw)
-            except Exception:
-                p = None
+            except Exception as e:
+                p, self.why = None, '有文件，解不开（%s）' % type(e).__name__
             if p:
                 # 只给（用完会删）folder 里的；别处的可能是微信自己的缓存，复制一份
                 if os.path.dirname(os.path.abspath(p)) != os.path.abspath(folder):

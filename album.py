@@ -39,6 +39,13 @@ def _sniff(head):
     return ''
 
 
+MISSED = {}                            # 这次打开以来没存成的照片：{原因: 张数}（体检里看）
+
+
+def missed():
+    return '；'.join('%s %d 张' % x for x in sorted(MISSED.items(), key=lambda x: -x[1])) or '没有'
+
+
 class Album:
     def __init__(self, here):
         self.dir = os.path.join(here, DIR)
@@ -51,10 +58,12 @@ class Album:
                 return name + ext                  # 存过了
         p = media.image(chat, shard, local_id, tmp)
         if not p:
+            self._miss(getattr(media, 'why', '') or '没取到')
             return ''
         try:
             ext = _ext(p)
             if not ext:
+                self._miss('解出来不是图片')
                 return ''
             full = os.path.join(self.dir, *(name + ext).split('/'))
             os.makedirs(os.path.dirname(full), exist_ok=True)
@@ -69,6 +78,10 @@ class Album:
                 os.remove(p)
             except OSError:
                 pass
+
+    @staticmethod
+    def _miss(why):
+        MISSED[why] = MISSED.get(why, 0) + 1
 
     @staticmethod
     def _name(chat, shard, local_id, t):

@@ -33,24 +33,58 @@ MAX_PICS = 3000                        # 看过的图片最多存几张
 _PASS_HEADERS = ('content-type', 'content-disposition', 'x-wb-version', 'cache-control')
 
 
+def app_name(secure=False):
+    """这台上显示的名字（用户 2026-12-19 定的）：平常的叫微小秘，保密版叫微小秘S。"""
+    return '微小秘S' if secure else '微小秘'
+
+
+def brand(page, secure=False):
+    """主控给的网页里标题写的是微小秘；保密版改成微小秘S。"""
+    if not secure:
+        return page
+    for tag in ('<title>', '<h1>'):
+        page = page.replace((tag + app_name()).encode(), (tag + app_name(True)).encode(), 1)
+    return page
+
+
+def password_page(secure=False, note='', ok=False):
+    """「改密码」：登录以后自己改，要先写对现在的密码。"""
+    box = '<div class="%s">%s</div>' % ('ok' if ok else 'bad', html.escape(note)) if note else ''
+    form = '' if ok else (
+        '<input type="password" name="old" placeholder="现在的密码" autofocus autocomplete="current-password">'
+        '<input type="password" name="new" placeholder="新密码（至少 6 位）" autocomplete="new-password">'
+        '<input type="password" name="again" placeholder="新密码再写一遍" autocomplete="new-password">'
+        '<button type="submit">改好</button>')
+    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>改密码 · @APP@</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
+            'display:flex;align-items:center;justify-content:center;height:100vh}form{background:#fff;padding:32px 36px;border-radius:12px;'
+            'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}'
+            'p{color:#888;font-size:13px;margin:6px 0 18px}input{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;'
+            'border:1px solid #ddd;border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;font-size:15px;border:0;'
+            'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}'
+            '.ok{color:#07c160;font-size:14px;margin:0 0 12px}</style></head>'
+            '<body><form method="post" action="/__password"><h1>改密码</h1><p>只改打开这个网页的密码。忘了的话，请主控那边重新设一个。</p>@BOX@@FORM@'
+            '<p style="margin:14px 0 0;text-align:center"><a href="/" style="color:#07c160">回去</a></p></form></body></html>'
+            ).replace('@APP@', app_name(secure)).replace('@BOX@', box).replace('@FORM@', form).encode('utf-8')
+
+
 def login_page(name, bad=False, secure=False, why=''):
     t = html.escape(name or '被控端')
-    tag = 'client S · 保密' if secure else 'client'
     if secure:
         t += '<br><span style="color:#b26a00">保密：你的数据在主控上是加密存放的，钥匙只在这台电脑上；这台电脑登录了绑定的微信才能打开。</span>'
     if why:
         t += '<br><span style="color:#d93025">' + html.escape(why) + '</span>'
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>微信小秘 · @TAG@</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
+            '<title>@APP@</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
             'display:flex;align-items:center;justify-content:center;height:100vh}form{background:#fff;padding:32px 36px;border-radius:12px;'
             'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}small{color:#07c160;font-weight:500}'
             'p{color:#888;font-size:13px;margin:6px 0 18px}input{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;'
             'border:1px solid #ddd;border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;font-size:15px;border:0;'
             'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}</style></head>'
-            '<body><form method="post" action="/__login"><h1>微信小秘 <small>@TAG@</small></h1><p>@T@</p>@BAD@'
+            '<body><form method="post" action="/__login"><h1>@APP@</h1><p>@T@</p>@BAD@'
             '<input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">'
             '<button type="submit">进入</button><p style="margin:14px 0 0;text-align:center"><a href="/__wechat" style="color:#07c160">选这台电脑上的微信</a></p></form></body></html>'
-            ).replace('@TAG@', tag).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
+            ).replace('@APP@', app_name(secure)).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
 
 
 def wechat_page(got, note=''):
@@ -68,12 +102,12 @@ def wechat_page(got, note=''):
     if not rows:
         rows = '<p>这台电脑上没找到开着的微信：先打开微信、登录好，再刷新这一页。</p>'
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>选微信 · 微信小秘</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
+            '<title>选微信 · 微小秘</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
             'display:flex;align-items:center;justify-content:center;min-height:100vh}.box{background:#fff;padding:28px 32px;border-radius:12px;'
             'box-shadow:0 4px 24px rgba(0,0,0,.08);width:380px}h1{font-size:20px;margin:0 0 6px}p{color:#888;font-size:13px}'
             'button{border:0;border-radius:8px;background:#07c160;color:#fff;cursor:pointer;font-size:14px}small{color:#07c160}'
             '.note{color:#07c160;font-size:14px}</style></head><body><div class="box"><h1>选这台电脑上的微信</h1>'
-            '<p>这台电脑开着几个微信时，选一个给微信小秘用。选了以后这边的程序会重启一下，十几秒后再刷新。</p>@NOTE@@ROWS@'
+            '<p>这台电脑开着几个微信时，选一个给微小秘用。选了以后这边的程序会重启一下，十几秒后再刷新。</p>@NOTE@@ROWS@'
             '<p style="text-align:center;margin-top:16px"><a href="/" style="color:#07c160">回去</a></p></div></body></html>'
             ).replace('@NOTE@', '<div class="note">%s</div>' % html.escape(note) if note else '').replace('@ROWS@', rows).encode('utf-8')
 
@@ -299,6 +333,27 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             got, note = {}, note or '读不到这台的微信：%s' % e
         return self._send(200, wechat_page(got, note), headers={'Cache-Control': 'no-store'})
 
+    def _password(self, token, body):
+        """自己改密码：现在的密码由主控核对，错了只说「验证失败」（和登录一样，连错会锁）。"""
+        sec = getattr(self.web.agent, 'secure', None) is not None
+        note, ok, h = '', False, {'Cache-Control': 'no-store'}
+        if self.command == 'POST':
+            q = urllib.parse.parse_qs(body.decode('utf-8', 'replace'), keep_blank_values=True)
+            old, new, again = ((q.get(k) or [''])[0] for k in ('old', 'new', 'again'))
+            if len(new) < 6:
+                note = '新密码至少 6 位'
+            elif new != again:
+                note = '两遍新密码不一样'
+            else:
+                r = self.web.ask({'op': 'passwd', 'token': token, 'old': old, 'new': new})
+                if r and r[0].get('ok') and r[0].get('token'):
+                    note, ok = '改好了，下次登录用新密码', True
+                    h['Set-Cookie'] = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, r[0]['token'])
+                    log.info('这台电脑上的人自己改了网页密码')
+                else:
+                    note = '验证失败'
+        return self._send(200, password_page(sec, note, ok), headers=h)
+
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
         if n > MAX_BODY:
@@ -348,9 +403,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             page = web.shell()
             if page is None:
                 return self._login(True, clear=True)
-            if getattr(web.agent, 'secure', None) is not None:     # 左上角写明是保密的
-                page = page.replace('>client</small>'.encode(), '>client S · 保密</small>'.encode(), 1)
+            page = brand(page, getattr(web.agent, 'secure', None) is not None)
+            page = page.replace(b'<head>', b'<head><script>window.WB_PW=1</script>', 1)       # 这一版会「改密码」：网页顶上放入口
             return self._send(200, page, headers={'Cache-Control': 'no-store'})
+        if bare == '/__password':
+            return self._password(token, body) if token else self._login(False)
         # 其余的都是数据：原样问主控
         if not token:
             return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
@@ -370,6 +427,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         hs = {k: v for k, v in (head.get('headers') or {}).items() if k.lower() in _PASS_HEADERS and k.lower() != 'content-type'}
         ctype = (head.get('headers') or {}).get('Content-Type') or 'application/octet-stream'
         status = int(head.get('status') or 502)
+        if bare == '/bzwd':
+            data = brand(bytes(data), getattr(web.agent, 'secure', None) is not None)
         if self.command == 'GET' and status == 200 and ctype.startswith('image/'):
             web.keep_pic(path, ctype, data)
         return self._send(status, data, ctype, hs)

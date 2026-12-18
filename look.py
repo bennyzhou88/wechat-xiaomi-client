@@ -232,6 +232,11 @@ def _children():
     return '；'.join(rows[:20]) or '没有'
 
 
+def _missed():
+    import album
+    return album.missed()
+
+
 def _hungry():
     """最占内存的几个程序（同名的加在一起）。"""
     import psutil
@@ -306,6 +311,7 @@ def report(agent, here=None):
     mem, disk = psutil.virtual_memory(), shutil.disk_usage(here)
     put('电脑', '占用', lambda: 'CPU %d%%，内存 %d%%（还剩 %.1f GB），硬盘还剩 %.0f GB' % (psutil.cpu_percent(0.5), mem.percent, mem.available / 2 ** 30, disk.free / 2 ** 30))
     put('电脑', '最占内存的', lambda: '共 %.0f GB；%s' % (mem.total / 2 ** 30, _hungry()))
+    put('电脑', '没存成的照片', _missed)
     put('电脑', '开机自动运行', _startup)
     put('电脑', '依赖', _packages)
     if agent.experts:

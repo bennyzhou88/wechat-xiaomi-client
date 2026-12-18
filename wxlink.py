@@ -33,6 +33,8 @@ logging.getLogger('websockets').setLevel(logging.WARNING)      # 每次连上断
 PROTO = 1
 ZERO = bytes(16)                       # 不属于任何 app：被控端报自己的状态
 CHUNK = 256 * 1024
+PING_EVERY, PING_WAIT = 20, 90         # 隔多久问一声、多久没回音才算断了。两地之间绕中转时，图片排在心跳前面，
+                                       # 20 秒等不到很常见（2026-12-18 实机：49 秒断一次，图片永远传不完），别改小
 MAX_FILE = 500 * 1024 * 1024
 MAX_FRAME = 96 * 1024 * 1024           # 一次翻几千条聊天记录的 json 可能有十几 MB
 
@@ -43,6 +45,14 @@ class LinkError(RuntimeError):
 
 class Incomplete(LinkError):
     """传文件时换了连接，只收到半截：重新传一次就好。"""
+
+
+def drop(ws):
+    """关掉已经被新连接顶替的旧连接。对方没了时要等好几秒，不能让新连接跟着等。"""
+    def close():
+        with contextlib.suppress(Exception):
+            ws.close()
+    threading.Thread(target=close, name='wxlink-drop', daemon=True).start()
 
 
 # ---------------------------------------------------------------- 连接码

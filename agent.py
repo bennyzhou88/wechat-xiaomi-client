@@ -669,7 +669,7 @@ class Agent:
             url = urls[i % len(urls)]
             i += 1
             try:
-                with connect(url, max_size=L.MAX_FRAME, open_timeout=8, ping_interval=20, ping_timeout=20,
+                with connect(url, max_size=L.MAX_FRAME, open_timeout=8, ping_interval=L.PING_EVERY, ping_timeout=L.PING_WAIT,
                              proxy=None) as ws:
                     L.greet(ws, token, 'client', self.name, ver=version())
                     self.up_at = time.time()

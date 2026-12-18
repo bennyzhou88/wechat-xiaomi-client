@@ -5,12 +5,14 @@
   种子最低的一个字节 = 文件末尾用的异或值 —— 缩略图末尾一定是 FF D9，直接就能看出来；
   AES 密钥 = md5(种子 + 微信号) 的前 16 个字 —— 剩下 24 位（1600 多万种）挨个试，能把图片开头解成 JPEG 的就是。
 每个号只要算一次（十几秒到一两分钟），由 wechat_accounts 存着，以后直接用。
+微信自己的统计文件名里常常就写着种子（2026-12-19，办法来自 wechatauto 1.3.0.10）：先看那个（from_files），找不到再试。
 试的时候另开一个低优先级的进程，不拖慢机器人；微信号从标准输入传进去，不出现在命令行里。
 """
 import glob
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -18,6 +20,7 @@ from collections import Counter
 V2 = b'\x07\x08V2'
 HIGH = 1 << 24              # 去掉最低一个字节后要试多少种
 STEP = 1 << 16
+WX_DIR = os.path.join(os.environ.get('APPDATA') or '', 'Tencent', 'xwechat')      # 微信放统计文件的地方
 
 
 def samples(account_dir, limit=200):
@@ -63,6 +66,28 @@ def check(seed, wxid, found):
     """这个种子能不能解开这些图片（found = samples 的结果）。"""
     xor, blocks = found
     return bool(seed) and seed & 0xFF == xor and _opens(seed, wxid.encode('utf-8'), blocks)
+
+
+def _codes(account_dir):
+    """微信统计文件 kvcomm/key_<种子>_….statistic 的名字里的数，新的在前。只看文件名，不打开。"""
+    roots = [WX_DIR] + glob.glob(os.path.join(glob.escape(WX_DIR), '*')) + [account_dir, os.path.dirname(os.path.abspath(account_dir))]
+    got = {}
+    for root in roots:
+        for rel in ('kvcomm', os.path.join('net', 'kvcomm'), os.path.join('ilink', 'kvcomm')):
+            for p in glob.glob(os.path.join(glob.escape(root), rel, 'key_*.statistic')):
+                m = re.match(r'key_(\d{1,10})_', os.path.basename(p))
+                if m and 0 < int(m.group(1)) < 1 << 32:
+                    try:
+                        at = os.path.getmtime(p)
+                    except OSError:
+                        at = 0
+                    got[int(m.group(1))] = max(at, got.get(int(m.group(1)), 0))
+    return sorted(got, key=lambda n: -got[n])
+
+
+def from_files(wxid, found, account_dir):
+    """从微信的统计文件名里找种子，能解开本机图片的才算；没有返回 None。"""
+    return next((n for n in _codes(account_dir) if check(n, wxid, found)), None)
 
 
 def _try(job):

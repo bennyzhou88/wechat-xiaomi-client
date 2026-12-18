@@ -335,23 +335,28 @@ def image_seed(db):
         if not found or (have and imgkey.check(have[0], db.wxid, found)):
             return have[0] if have else None
         key = 'image_calc|' + ACCT_PREFIX + acct
-        miss = (_load_seed_file().get(key) or {}).get('miss') or 0
-        if time.time() - miss < IMAGE_RETRY_SECONDS:
-            return None
-        log.info('[密钥] 第一次解这个号的图片，用本机的图片算密钥（不读微信内存，约一分钟）')
         start = time.time()
         try:
-            seed = imgkey.find(db.wxid, found)
+            seed = imgkey.from_files(db.wxid, found, db.account_dir)
         except Exception as e:
-            log.warning('[密钥] 算图片密钥出错：%s', type(e).__name__)
+            log.warning('[密钥] 看微信的统计文件出错：%s', type(e).__name__)
             seed = None
+        if not seed:
+            miss = (_load_seed_file().get(key) or {}).get('miss') or 0
+            if time.time() - miss < IMAGE_RETRY_SECONDS:
+                return None
+            log.info('[密钥] 第一次解这个号的图片，用本机的图片算密钥（不读微信内存，约一分钟）')
+            try:
+                seed = imgkey.find(db.wxid, found)
+            except Exception as e:
+                log.warning('[密钥] 算图片密钥出错：%s', type(e).__name__)
         with _seed_lock:
             disk = _load_seed_file()
             if seed:
                 disk.pop(key, None)
                 disk[IMAGE_FUNC + '|' + ACCT_PREFIX + acct] = {'v': [seed, None], 'acct': acct, 'wxid': wxid_of(acct),
                                                               't': int(time.time())}
-                log.info('[密钥] 图片密钥算好了，用了 %.0f 秒，以后不用再算', time.time() - start)
+                log.info('[密钥] 图片密钥找到了，用了 %.0f 秒，以后不用再找', time.time() - start)
             else:
                 disk[key] = {'miss': time.time()}
                 log.warning('[密钥] 图片密钥没算出来，图片暂时解不开，明天再试')

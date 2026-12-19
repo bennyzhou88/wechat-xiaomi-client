@@ -207,6 +207,8 @@ class Agent:
         self._updating = threading.Lock()
         self._open = open_wechat
         self.wx = None
+        self._alive = (0.0, '')                    # wechat_now 上次核对的 (时间, wxid)
+        self._alive_lock = threading.Lock()
         self.why = '正在接微信'
         self.run_id = uuid.uuid4().hex
         self.started = time.time()
@@ -245,6 +247,25 @@ class Agent:
                     self.report()
                 time.sleep(every)
 
+    def wechat_now(self, keep=10):
+        """这台现在真登录着的、接好的那个微信号；微信退出、没登录 → ''（网页靠它认人）。几秒内问过的用上次的。"""
+        a = getattr(self.wx, 'account', None)
+        if a is None:
+            return ''
+        with self._alive_lock:
+            if time.monotonic() - self._alive[0] < keep and self._alive[0]:
+                return self._alive[1]
+            got = ''
+            try:
+                import wechat_accounts as WA
+                hit = WA.account_of_pid(a.pid)
+                if (hit and hit[1] == a.account) or any(x.account == a.account for x in WA.running_accounts(with_names=False)):
+                    got = a.wxid                   # 后一半：微信重开过，进程号变了
+            except Exception as e:
+                log.warning('核对微信还在不在出错：%s', e)
+            self._alive = (time.monotonic(), got)
+            return got
+
     def my_key(self):
         """Client S：这台登录的微信对得上才给钥匙（第一次就绑上它）。"""
         if self.secure is None or self.wx is None:
@@ -278,7 +299,7 @@ class Agent:
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
-                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True,
+                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True, 'web_wx': True,
                 'voice': voice_state(),
                 'update': self.updater.view() if self.updater else None}
 

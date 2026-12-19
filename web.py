@@ -5,7 +5,8 @@
 
 * 网页本身（排版、按钮、脚本）第一次从主控取来，存在 webcache/ 里，以后直接用；主控换了新版或改了能看哪几页才重新取。
 * 点按钮、存设置时只传数据：经已经连着主控的那条线，压缩了来回（wxlink.pack）。
-* 密码由主控核对；主控没开、线断了、密码不对，一律只说「验证失败」。能看哪几页也由主控定。
+* 不用密码（2026-12-19）：这台电脑上登录着绑定的微信就进得去，绑的是哪个由主控记着、核对；微信退出、换了号就进不去。
+  主控没开、线断了，一律只说「验证失败」。能看哪几页也由主控定。
 * 这里不存设置、聊天、Key，只存网页和看过的图片。
 """
 import hashlib
@@ -49,44 +50,21 @@ def brand(page, secure=False):
     return page
 
 
-def password_page(secure=False, note='', ok=False):
-    """「改密码」：登录以后自己改，要先写对现在的密码。"""
-    box = '<div class="%s">%s</div>' % ('ok' if ok else 'bad', html.escape(note)) if note else ''
-    form = '' if ok else (
-        '<input type="password" name="old" placeholder="现在的密码" autofocus autocomplete="current-password">'
-        '<input type="password" name="new" placeholder="新密码（至少 6 位）" autocomplete="new-password">'
-        '<input type="password" name="again" placeholder="新密码再写一遍" autocomplete="new-password">'
-        '<button type="submit">改好</button>')
-    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>改密码 · @APP@</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
-            'display:flex;align-items:center;justify-content:center;height:100vh}form{background:#fff;padding:32px 36px;border-radius:12px;'
-            'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}'
-            'p{color:#888;font-size:13px;margin:6px 0 18px}input{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;'
-            'border:1px solid #ddd;border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;font-size:15px;border:0;'
-            'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}'
-            '.ok{color:#07c160;font-size:14px;margin:0 0 12px}</style></head>'
-            '<body><form method="post" action="/__password"><h1>改密码</h1><p>只改打开这个网页的密码。忘了的话，请主控那边重新设一个。</p>@BOX@@FORM@'
-            '<p style="margin:14px 0 0;text-align:center"><a href="/" style="color:#07c160">回去</a></p></form></body></html>'
-            ).replace('@APP@', app_name(secure)).replace('@BOX@', box).replace('@FORM@', form).encode('utf-8')
-
-
 def login_page(name, bad=False, secure=False, why=''):
-    t = html.escape(name or '被控端')
+    """没认上微信时看到的页：写明为什么，可以再试、换微信。"""
+    t = html.escape(name or '被控端') + '<br>不用密码：这台电脑上登录着绑定的微信就能打开。'
     if secure:
-        t += '<br><span style="color:#b26a00">保密：你的数据在主控上是加密存放的，钥匙只在这台电脑上；这台电脑登录了绑定的微信才能打开。</span>'
-    if why:
-        t += '<br><span style="color:#d93025">' + html.escape(why) + '</span>'
+        t += '<br><span style="color:#b26a00">保密：你的数据在主控上是加密存放的，钥匙只在这台电脑上。</span>'
+    note = '验证失败' + ('：' + why if why else '') if bad else ''
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>@APP@</title><style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f6f7;'
             'display:flex;align-items:center;justify-content:center;height:100vh}form{background:#fff;padding:32px 36px;border-radius:12px;'
-            'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}small{color:#07c160;font-weight:500}'
-            'p{color:#888;font-size:13px;margin:6px 0 18px}input{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;'
-            'border:1px solid #ddd;border-radius:8px;margin-bottom:12px}button{width:100%;padding:10px;font-size:15px;border:0;'
+            'box-shadow:0 4px 24px rgba(0,0,0,.08);width:300px}h1{font-size:20px;margin:0 0 4px}'
+            'p{color:#888;font-size:13px;margin:6px 0 18px}button{width:100%;padding:10px;font-size:15px;border:0;'
             'border-radius:8px;background:#07c160;color:#fff;cursor:pointer}.bad{color:#d93025;font-size:14px;margin:0 0 12px}</style></head>'
             '<body><form method="post" action="/__login"><h1>@APP@</h1><p>@T@</p>@BAD@'
-            '<input type="password" name="password" placeholder="密码" autofocus autocomplete="current-password">'
-            '<button type="submit">进入</button><p style="margin:14px 0 0;text-align:center"><a href="/__wechat" style="color:#07c160">选这台电脑上的微信</a></p></form></body></html>'
-            ).replace('@APP@', app_name(secure)).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
+            '<button type="submit">用微信验证，进入</button><p style="margin:14px 0 0;text-align:center"><a href="/__wechat" style="color:#07c160">选这台电脑上的微信</a></p></form></body></html>'
+            ).replace('@APP@', app_name(secure)).replace('@T@', t).replace('@BAD@', '<div class="bad">%s</div>' % html.escape(note) if note else '').encode('utf-8')
 
 
 def wechat_page(got, note='', who=''):
@@ -325,21 +303,49 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def _login(self, bad, clear=False):
+    def _login(self, bad, clear=False, why=''):
         h = {'Cache-Control': 'no-store'}
         if clear:
             h['Set-Cookie'] = '%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict' % self.web.cookie
         a = self.web.agent
-        sec = getattr(a, 'secure', None) is not None
-        why = ''
-        if sec and a.my_key() is None:
-            why = '这台电脑没有登录绑定的微信' if a.wx is not None else '这台电脑的微信还没登录好'
-        self._send(200, login_page(getattr(a, 'name', ''), bad or bool(why), sec, why), headers=h)
+        self._send(200, login_page(getattr(a, 'name', ''), bad, getattr(a, 'secure', None) is not None, why), headers=h)
 
-    def _wechat_ok(self):
-        """Client S：这台电脑登录的是绑定的微信才放行。"""
+    def _why(self):
+        """这台电脑上的微信能不能放行：能 → ''，不能 → 原因。每个请求都看（agent 那边几秒核对一次），微信一退出就打不开了。"""
         a = self.web.agent
-        return getattr(a, 'secure', None) is None or a.my_key() is not None
+        if not a.wechat_now():
+            return '这台电脑的微信没登录，或者还没接好'
+        if getattr(a, 'secure', None) is not None and a.my_key() is None:      # Client S：要是绑定钥匙的那个
+            return '这台电脑没有登录绑定的微信'
+        return ''
+
+    def _enter(self):
+        """认微信：主控核对这台接着的是不是绑定的那个。行 → 登录用的 cookie；不行 → None（已经回了登录页）。"""
+        web = self.web
+        r = web.ask({'op': 'wx', 'stamp': web.stamp()})
+        if not r or not r[0].get('ok') or not r[0].get('token'):
+            why = '要登录绑定的微信「%s」' % r[0]['wx'] if r and r[0].get('why') == 'wx' else ''
+            self._login(True, clear=True, why=why)
+            return None
+        web.keep_shell(r[0].get('stamp'), r[1])
+        return '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (web.cookie, r[0]['token'])
+
+    def _page(self, cookie=''):
+        page = self.web.shell()
+        if page is None:
+            return self._login(True, clear=True)
+        h = {'Cache-Control': 'no-store'}
+        if cookie:
+            h['Set-Cookie'] = cookie
+        return self._send(200, brand(page, getattr(self.web.agent, 'secure', None) is not None), headers=h)
+
+    def _from_here(self):
+        """只认这台浏览器直接打开的：别的网站借浏览器转过来的不理（登录不用密码，这一道不能少）。"""
+        ok = ('127.0.0.1', 'localhost')
+        if (urllib.parse.urlsplit('//' + self.headers.get('Host', '')).hostname or '') not in ok:
+            return False
+        o = self.headers.get('Origin')
+        return o is None or (urllib.parse.urlsplit(o).hostname or '') in ok
 
     def _wechat(self, body):
         a = self.web.agent
@@ -363,27 +369,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             got, note = {}, note or '读不到这台的微信：%s' % e
         return self._send(200, wechat_page(got, note, getattr(a, 'name', '')), headers={'Cache-Control': 'no-store'})
 
-    def _password(self, token, body):
-        """自己改密码：现在的密码由主控核对，错了只说「验证失败」（和登录一样，连错会锁）。"""
-        sec = getattr(self.web.agent, 'secure', None) is not None
-        note, ok, h = '', False, {'Cache-Control': 'no-store'}
-        if self.command == 'POST':
-            q = urllib.parse.parse_qs(body.decode('utf-8', 'replace'), keep_blank_values=True)
-            old, new, again = ((q.get(k) or [''])[0] for k in ('old', 'new', 'again'))
-            if len(new) < 6:
-                note = '新密码至少 6 位'
-            elif new != again:
-                note = '两遍新密码不一样'
-            else:
-                r = self.web.ask({'op': 'passwd', 'token': token, 'old': old, 'new': new})
-                if r and r[0].get('ok') and r[0].get('token'):
-                    note, ok = '改好了，下次登录用新密码', True
-                    h['Set-Cookie'] = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (self.web.cookie, r[0]['token'])
-                    log.info('这台电脑上的人自己改了网页密码')
-                else:
-                    note = '验证失败'
-        return self._send(200, password_page(sec, note, ok), headers=h)
-
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
         if n > MAX_BODY:
@@ -399,23 +384,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = self._body()
         except ValueError:
             return self._send(413, b'too large', 'text/plain')
+        if not self._from_here():
+            return self._send(403, b'')
         if bare == '/favicon.ico':
             return self._send(204, b'')
         if bare == '/__wechat':                  # 选这台的微信：只有坐在这台前才打得开（127.0.0.1），不用登录（没选好就登录不了）
             return self._wechat(body)
-        if not self._wechat_ok():
+        why = self._why()
+        if why:
             if bare in ('/', '/__login', '/__logout'):
-                return self._login(True, clear=True)
+                return self._login(True, clear=True, why=why)
             return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
         if bare == '/__login' and self.command == 'POST':
-            pw = (urllib.parse.parse_qs(body.decode('utf-8', 'replace')).get('password') or [''])[0]
-            r = web.ask({'op': 'login', 'password': pw, 'stamp': web.stamp()}) if pw else None
-            if not r or not r[0].get('ok') or not r[0].get('token'):
-                return self._login(True, clear=True)
-            web.keep_shell(r[0].get('stamp'), r[1])
+            cookie = self._enter()
+            if cookie is None:
+                return
             self.send_response(303)
             self.send_header('Location', '/')
-            self.send_header('Set-Cookie', '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (self.web.cookie, r[0]['token']))
+            self.send_header('Set-Cookie', cookie)
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
@@ -424,20 +410,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 web.ask({'op': 'logout', 'token': token}, timeout=5)
             return self._login(False, clear=True)
         if bare == '/' and self.command == 'GET':
-            if not token:
-                return self._login(False)
-            r = web.ask({'op': 'open', 'token': token, 'stamp': web.stamp()})
-            if not r or not r[0].get('ok'):
-                return self._login(True, clear=True)
-            web.keep_shell(r[0].get('stamp'), r[1])
-            page = web.shell()
-            if page is None:
-                return self._login(True, clear=True)
-            page = brand(page, getattr(web.agent, 'secure', None) is not None)
-            page = page.replace(b'<head>', b'<head><script>window.WB_PW=1</script>', 1)       # 这一版会「改密码」：网页顶上放入口
-            return self._send(200, page, headers={'Cache-Control': 'no-store'})
-        if bare == '/__password':
-            return self._password(token, body) if token else self._login(False)
+            r = web.ask({'op': 'open', 'token': token, 'stamp': web.stamp()}) if token else None
+            if r and r[0].get('ok'):
+                web.keep_shell(r[0].get('stamp'), r[1])
+                return self._page()
+            cookie = self._enter()                 # 没登录过、登录过期了：直接认微信
+            return None if cookie is None else self._page(cookie)
         # 其余的都是数据：原样问主控
         if not token:
             return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})

@@ -28,6 +28,7 @@ import album                  # noqa: E402
 import cbhost                 # noqa: E402
 import look                   # noqa: E402
 import see                    # noqa: E402
+import speak                  # noqa: E402
 import upgrade                # noqa: E402
 import web as webpage         # noqa: E402
 import wxlink as L            # noqa: E402
@@ -399,6 +400,8 @@ class Agent:
             if meth in ('run', 'kit'):
                 got['files'] = [(rel, ms, L.File(p)) for rel, ms, p in got['files'] if readable(p)]
             return got
+        if kind == 'say' and meth in ('play', 'voices'):   # 用这台的语音念一句（询价播报）：不用等微信
+            return getattr(speak, meth)(*args)
         if kind == 'al' and meth == 'get':                 # 看相册里的照片：不用等微信
             p = album.Album(HERE).get(*args)
             return L.File(p) if p else None

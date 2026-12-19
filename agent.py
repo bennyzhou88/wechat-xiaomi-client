@@ -248,12 +248,24 @@ class Agent:
                 time.sleep(every)
 
     def wechat_now(self, keep=10):
-        """这台现在真登录着的、接好的那个微信号；微信退出、没登录 → ''（网页靠它认人）。几秒内问过的用上次的。"""
+        """这台现在真登录着的、接好的那个微信号；微信退出、没登录 → ''（网页靠它认人）。
+        keep 秒内问过的用上次的；过了但不到一分钟的，先用上次的、后台再核对（核对一次要一秒多，网页不等它）。"""
         a = getattr(self.wx, 'account', None)
         if a is None:
             return ''
+        at, last = self._alive
+        age = time.monotonic() - at if at else 1e9
+        if age < keep:
+            return last
+        if keep and last and age < 60:
+            if not self._alive_lock.locked():
+                threading.Thread(target=self._look_alive, args=(a, at), name='wechat-now', daemon=True).start()
+            return last
+        return self._look_alive(a, at)
+
+    def _look_alive(self, a, at):
         with self._alive_lock:
-            if time.monotonic() - self._alive[0] < keep and self._alive[0]:
+            if self._alive[0] != at:               # 等锁的时候别人刚核对过
                 return self._alive[1]
             got = ''
             try:

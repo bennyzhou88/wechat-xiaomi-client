@@ -156,8 +156,11 @@ class Accounts:
     def list(self):
         import wechat_accounts as WA
         cur = self.current()
-        return {'current': cur, 'accounts': [dict(a, selected=bool(cur) and WA.is_target(a, cur))
-                                             for a in WA.describe_all()]}
+        out = []
+        for a in WA.describe_all():
+            on = bool(cur) and WA.is_target(a, cur)
+            out.append(dict(a, selected=on, taken=not on and WA.held(a['account'])))      # taken：这台电脑上另一个被控端在用
+        return {'current': cur, 'accounts': out}
 
     def choose(self, value):
         with open(self.path, encoding='utf-8-sig') as f:

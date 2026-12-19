@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-被控端电脑上的网页（2026-12-17）：只许这台电脑自己打开（127.0.0.1），默认端口 5800。
+被控端电脑上的网页（2026-12-17）：只许这台电脑自己打开（127.0.0.1），默认端口 5800；
+一台电脑有几个被控端时，被占了就用后面的（5801…），记在 webcache/port.txt，「打开网页.bat」照它开（2026-12-19）。
 
 * 网页本身（排版、按钮、脚本）第一次从主控取来，存在 webcache/ 里，以后直接用；主控换了新版或改了能看哪几页才重新取。
 * 点按钮、存设置时只传数据：经已经连着主控的那条线，压缩了来回（wxlink.pack）。
@@ -26,6 +27,7 @@ import wxlink as L
 log = logging.getLogger('web')
 
 PORT = 5800
+PORTS = 10                             # 被占了往后试几个
 COOKIE = 'wbp'
 WAIT = 60                              # 等主控回答最多几秒
 MAX_BODY = 60 * 1024 * 1024
@@ -87,7 +89,7 @@ def login_page(name, bad=False, secure=False, why=''):
             ).replace('@APP@', app_name(secure)).replace('@T@', t).replace('@BAD@', '<div class="bad">验证失败</div>' if bad else '').encode('utf-8')
 
 
-def wechat_page(got, note=''):
+def wechat_page(got, note='', who=''):
     """「选这台电脑上的微信」：这台开着的几个微信，点一个就用它（被控端会重启一下）。"""
     rows = ''
     for a in (got or {}).get('accounts') or []:
@@ -97,8 +99,8 @@ def wechat_page(got, note=''):
         rows += ('<form method="post" action="/__wechat" style="display:flex;align-items:center;justify-content:space-between;'
                  'border:1px solid #eee;border-radius:8px;padding:10px 12px;margin-bottom:8px"><span>%s%s</span>'
                  '<input type="hidden" name="account" value="%s">%s</form>'
-                 % (name, ' <small>（正在用）</small>' if on else '', acc,
-                    '' if on else '<button type="submit" style="width:auto;padding:6px 14px">用这个</button>'))
+                 % (name, ' <small>（正在用）</small>' if on else ' <small style="color:#888">（这台电脑上另一个微小秘在用）</small>' if a.get('taken') else '', acc,
+                    '' if on or a.get('taken') else '<button type="submit" style="width:auto;padding:6px 14px">用这个</button>'))
     if not rows:
         rows = '<p>这台电脑上没找到开着的微信：先打开微信、登录好，再刷新这一页。</p>'
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -107,9 +109,9 @@ def wechat_page(got, note=''):
             'box-shadow:0 4px 24px rgba(0,0,0,.08);width:380px}h1{font-size:20px;margin:0 0 6px}p{color:#888;font-size:13px}'
             'button{border:0;border-radius:8px;background:#07c160;color:#fff;cursor:pointer;font-size:14px}small{color:#07c160}'
             '.note{color:#07c160;font-size:14px}</style></head><body><div class="box"><h1>选这台电脑上的微信</h1>'
-            '<p>这台电脑开着几个微信时，选一个给微小秘用。选了以后这边的程序会重启一下，十几秒后再刷新。</p>@NOTE@@ROWS@'
+            '<p>给@WHO@换一个微信用，选了以后这边的程序会重启一下，十几秒后再刷新。想打开另一个微小秘的网页，不是在这里选：双击它自己文件夹里的「打开网页.bat」。</p>@NOTE@@ROWS@'
             '<p style="text-align:center;margin-top:16px"><a href="/" style="color:#07c160">回去</a></p></div></body></html>'
-            ).replace('@NOTE@', '<div class="note">%s</div>' % html.escape(note) if note else '').replace('@ROWS@', rows).encode('utf-8')
+            ).replace('@NOTE@', '<div class="note">%s</div>' % html.escape(note) if note else '').replace('@WHO@', '「%s」' % html.escape(who) if who else '微小秘').replace('@ROWS@', rows).encode('utf-8')
 
 
 class Web:
@@ -119,6 +121,21 @@ class Web:
         self._lock = threading.Lock()
         self._server = None
         os.makedirs(os.path.join(folder, 'pics'), exist_ok=True)
+
+    @property
+    def cookie(self):
+        """浏览器的登录记录不分端口：几个被控端要用不同的名字，不然登录一个就把另一个顶掉。"""
+        return COOKIE if self.port == PORT else COOKIE + str(self.port)
+
+    def _ports(self):
+        """先试上次用的，再从设置的端口往后试。"""
+        want = list(range(self.port, min(self.port + PORTS, 65536)))
+        try:
+            with open(os.path.join(self.folder, 'port.txt'), encoding='ascii') as f:
+                last = int(f.read().strip())
+        except (OSError, ValueError):
+            last = 0
+        return sorted(want, key=lambda p: p != last)
 
     # ------------------------------------------------------------ 和主控说话
     def ask(self, head, body=b'', timeout=WAIT):
@@ -222,11 +239,22 @@ class Web:
         class Handler(_Handler):
             pass
         Handler.web = web
-        try:
-            self._server = _Server(('127.0.0.1', self.port), Handler)
-        except OSError as e:
-            log.warning('本机网页没开起来（端口 %s）：%s', self.port, e)
+        why = ''
+        for port in self._ports():
+            try:
+                self._server = _Server(('127.0.0.1', port), Handler)
+                break
+            except OSError as e:
+                why = e
+        if self._server is None:
+            log.warning('本机网页没开起来（端口 %s 起 %s 个都不行）：%s', self.port, PORTS, why)
             return False
+        self.port = port
+        try:
+            with open(os.path.join(self.folder, 'port.txt'), 'w', encoding='ascii') as f:
+                f.write('%d\n' % port)
+        except OSError as e:
+            log.warning('网页的端口没记下来：%s', e)
         threading.Thread(target=self._server.serve_forever, name='web', daemon=True).start()
         log.info('本机网页：http://127.0.0.1:%s/', self.port)
         return True
@@ -234,6 +262,7 @@ class Web:
     def stop(self):
         if self._server is not None:
             self._server.shutdown()
+            self._server.server_close()
             self._server = None
 
 
@@ -281,7 +310,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _token(self):
         try:
             c = http.cookies.SimpleCookie(self.headers.get('Cookie', ''))
-            return c[COOKIE].value if COOKIE in c else ''
+            name = self.web.cookie
+            return c[name].value if name in c else ''
         except http.cookies.CookieError:
             return ''
 
@@ -298,7 +328,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _login(self, bad, clear=False):
         h = {'Cache-Control': 'no-store'}
         if clear:
-            h['Set-Cookie'] = '%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict' % COOKIE
+            h['Set-Cookie'] = '%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict' % self.web.cookie
         a = self.web.agent
         sec = getattr(a, 'secure', None) is not None
         why = ''
@@ -319,8 +349,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         note = ''
         if self.command == 'POST':
             want = (urllib.parse.parse_qs(body.decode('utf-8', 'replace')).get('account') or [''])[0].strip()
-            names = [str(x.get('account') or '') for x in (acc.list().get('accounts') or [])]
-            if want and want in names:           # 只许选这台真开着的
+            names = [str(x.get('account') or '') for x in (acc.list().get('accounts') or []) if not x.get('taken')]
+            if want and want in names:           # 只许选这台真开着的、没被另一个占着的
                 acc.choose(want)
                 log.info('这台电脑上的人自己选了微信')
                 a.restart()
@@ -331,7 +361,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             got = acc.list()
         except Exception as e:
             got, note = {}, note or '读不到这台的微信：%s' % e
-        return self._send(200, wechat_page(got, note), headers={'Cache-Control': 'no-store'})
+        return self._send(200, wechat_page(got, note, getattr(a, 'name', '')), headers={'Cache-Control': 'no-store'})
 
     def _password(self, token, body):
         """自己改密码：现在的密码由主控核对，错了只说「验证失败」（和登录一样，连错会锁）。"""
@@ -348,7 +378,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 r = self.web.ask({'op': 'passwd', 'token': token, 'old': old, 'new': new})
                 if r and r[0].get('ok') and r[0].get('token'):
                     note, ok = '改好了，下次登录用新密码', True
-                    h['Set-Cookie'] = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, r[0]['token'])
+                    h['Set-Cookie'] = '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (self.web.cookie, r[0]['token'])
                     log.info('这台电脑上的人自己改了网页密码')
                 else:
                     note = '验证失败'
@@ -385,7 +415,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             web.keep_shell(r[0].get('stamp'), r[1])
             self.send_response(303)
             self.send_header('Location', '/')
-            self.send_header('Set-Cookie', '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (COOKIE, r[0]['token']))
+            self.send_header('Set-Cookie', '%s=%s; Path=/; HttpOnly; SameSite=Strict' % (self.web.cookie, r[0]['token']))
             self.send_header('Content-Length', '0')
             self.end_headers()
             return

@@ -302,6 +302,7 @@ def report(agent, here=None):
     put('被控端', '正在做', lambda: '；'.join('%s 做了 %s' % (n, span(time.time() - t)) for n, t in list(agent.doing.values())) or '闲着')
     put('被控端', '最近慢的、没做成的', lambda: '\n'.join(list(agent.notable)[-15:]) or '没有')
     put('被控端', '主控', lambda: agent.hub or '没连上')
+    put('被控端', '这台的网页', lambda: 'http://127.0.0.1:%s/' % agent.web.port if agent.web and agent.web._server else '没开')
     put('微信', '接上了吗', lambda: ('好，监听 %d 个聊天' % st['listen']) if st['ready'] else st['why'])
     put('微信', '最近收发', lambda: '收到 %s，发出 %s' % tuple(span(time.time() - t) + '前' if t else '这次启动后还没有' for t in (st['last_in'], st['last_out'])))
     put('微信', '窗口', _wechat)

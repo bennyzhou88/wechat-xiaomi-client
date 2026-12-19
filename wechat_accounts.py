@@ -1014,13 +1014,28 @@ def pick(target):
 _held = []
 
 
+def _lock_name(account):
+    return 'Local\\WechatBot_account_' + re.sub(r'[^0-9A-Za-z_]', '_', str(account))
+
+
+def held(account):
+    """这个号现在有没有程序管着（只看，不占）。"""
+    import pywintypes
+    import win32api
+    import win32event
+    try:
+        win32api.CloseHandle(win32event.OpenMutex(0x00100000, False, _lock_name(account)))     # SYNCHRONIZE
+        return True
+    except pywintypes.error as e:
+        return e.winerror != 2                      # 2 = 没有这个锁
+
+
 def claim(acc):
     """用 Windows 命名互斥量占住这个号；已经被另一套程序占着返回 False。"""
     import win32api
     import win32event
     import winerror
-    name = 'Local\\WechatBot_account_' + re.sub(r'[^0-9A-Za-z_]', '_', acc.account)
-    h = win32event.CreateMutex(None, False, name)
+    h = win32event.CreateMutex(None, False, _lock_name(acc.account))
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
         win32api.CloseHandle(h)
         return False

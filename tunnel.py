@@ -152,9 +152,15 @@ class Tunnel:
             except subprocess.TimeoutExpired:
                 p.kill()
 
+    def host(self):
+        """在 Tailscale 里叫什么：只能用英文数字，中文名字的用电脑名。"""
+        for n in (self.name, os.environ.get('COMPUTERNAME'), 'client'):
+            s = str(n or '').lower()
+            if s.isascii() and re.search('[a-z0-9]', s):
+                return ('wxm-' + re.sub(r'[^a-z0-9]+', '-', s).strip('-'))[:50]
+
     def _spawn(self):
-        host = re.sub(r'[^a-z0-9-]+', '-', str(self.name).lower()).strip('-') or 'client'
-        return subprocess.Popen([self.exe, '-dir', self.dir, '-master', self.master, '-name', ('wxm-' + host)[:50]], cwd=self.dir,
+        return subprocess.Popen([self.exe, '-dir', self.dir, '-master', self.master, '-name', self.host()], cwd=self.dir,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 

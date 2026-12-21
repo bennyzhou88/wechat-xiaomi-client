@@ -7,6 +7,7 @@ work/
 update/
 webcache/
 album/
+tunnel/
 requirements.installed.txt
 *.wbkey
 secure.bin

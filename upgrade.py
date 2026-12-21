@@ -17,7 +17,7 @@ import time
 TRIAL = 300                   # 换上以后这么久没连上主控，就换回原来的
 ENV = 'WX_CLIENT_RUN'         # run.py 打开 agent.py 时带上：说明它会换新版
 _KEEP = {'config.json', 'requirements.installed.txt', 'license'}
-_DIRS = {'logs', 'temp', 'work', 'update', 'webcache', 'album', '__pycache__', '.git'}
+_DIRS = {'logs', 'temp', 'work', 'update', 'webcache', 'album', 'tunnel', '__pycache__', '.git'}
 _TYPES = ('.py', '.txt', '.md', '.bat')
 
 

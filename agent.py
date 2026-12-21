@@ -29,6 +29,7 @@ import cbhost                 # noqa: E402
 import look                   # noqa: E402
 import see                    # noqa: E402
 import speak                  # noqa: E402
+import tunnel                 # noqa: E402
 import upgrade                # noqa: E402
 import web as webpage         # noqa: E402
 import wxlink as L            # noqa: E402
@@ -217,6 +218,7 @@ class Agent:
         self.apps = {}
         self.cache = L.Cache(os.path.join(HERE, 'temp', 'have'))    # 传给主控的文件留几天，主控传回来时只说指纹
         self.wire = None
+        self.tunnel = None                         # 内置直连（tunnel.py）：主控打开了才用
         self.web = None                            # 这台电脑上的网页（web.py），回答经这里交给它
         self.secure = None                         # Client S（secure.py 的 Secure）：开着才有
         self.vault_state = ''                      # 主控上的保险箱：opened / open / made / none / 钥匙不对……
@@ -313,7 +315,7 @@ class Agent:
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
                 'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True, 'web_wx': True,
-                'voice': voice_state(),
+                'voice': voice_state(), 'tunnel': self.tunnel.view() if self.tunnel else None,
                 'update': self.updater.view() if self.updater else None}
 
     def report(self):
@@ -385,6 +387,8 @@ class Agent:
                 return self.accounts.flash(*args)
             if meth == 'update' and self.updater:
                 return self.update(*args)
+            if meth == 'tunnel' and self.tunnel:
+                return self.set_tunnel(*args)
             if meth in ('files', 'file', 'screen') and not self.allow_look:
                 raise ValueError('那台的 config.json 里写了不许看文件和屏幕（allow_look）')
             if meth == 'file':
@@ -500,6 +504,17 @@ class Agent:
         log.info('收到新版 %s，等手上的活做完就换上', upgrade.read(u.here).get('ver'))
         threading.Thread(target=self._change, name='update', daemon=True).start()
         return True
+
+    def set_tunnel(self, op, raw='', mac='', path=''):
+        """主控打开（传来程序，或者只说指纹）、关掉内置直连。"""
+        if op == 'off':
+            log.info('主控关掉了内置直连')
+            return self.tunnel.off()
+        u = self.updater
+        if u is None or u.why.startswith('那台的 config.json'):
+            raise ValueError(u.why if u else '这台不收主控传来的程序')
+        log.info('主控打开了内置直连')
+        return self.tunnel.install(u.token, self.run_id, raw, mac, path)
 
     def _change(self):
         end, free = time.time() + BUSY, 0
@@ -694,6 +709,11 @@ class Agent:
             time.sleep(REPORT)
             self.report()
             self.cache.tidy()
+            w, t = self.wire, self.tunnel
+            if w is not None and t is not None and t.better() and not self._jobs:
+                log.info('内置直连已经稳定直连，换过去')
+                with contextlib.suppress(Exception):
+                    w.ws.close()
             for aid, app in list(self.apps.items()):
                 while app.done_in and app.done_in[0][0] < time.time() - 3600:
                     shutil.rmtree(app.done_in.pop(0)[1], ignore_errors=True)
@@ -707,10 +727,16 @@ class Agent:
         from websockets.sync.client import connect
         threading.Thread(target=self.keep_wechat, name='wechat', daemon=True).start()
         threading.Thread(target=self._tidy, name='tidy', daemon=True).start()
-        i, shown, wait = 0, '', 1
+        i, shown, wait, tun = 0, '', 1, self.tunnel
+        if tun is not None:
+            tun.start()
+            tun.wait_first(lambda: self.exit_code is not None)
         while self.exit_code is None:
-            url = urls[i % len(urls)]
-            i += 1
+            url = tun.url() if tun is not None else ''
+            inner = bool(url)                      # 走内置直连；没有、刚断过就走连接码里的地址
+            if not inner:
+                url = urls[i % len(urls)]
+                i += 1
             try:
                 with connect(url, max_size=L.MAX_FRAME, open_timeout=8, ping_interval=L.PING_EVERY, ping_timeout=L.PING_WAIT,
                              proxy=None) as ws:
@@ -718,8 +744,11 @@ class Agent:
                     self.up_at = time.time()
                     self.wire, self.hub, shown, wait = L.Wire(ws, zip=True, cache=self.cache), url, '', 1
                     threading.Thread(target=self._settle, name='settle', daemon=True).start()
-                    i -= 1                         # 连得上的这个地址，下次先试它
-                    log.info('已连上主控：%s', url)
+                    if inner:
+                        tun.begun()
+                    else:
+                        i -= 1                     # 连得上的这个地址，下次先试它
+                    log.info('已连上主控：%s', '内置直连' if inner else url)
                     self.report()
                     for frame in ws:
                         self._frame(frame)
@@ -728,12 +757,17 @@ class Agent:
                 why = str(e) or type(e).__name__
                 if why != shown:
                     shown = why
-                    log.warning('没连上主控（%s）：%s', url, why)
+                    log.warning('没连上主控（%s）：%s', '内置直连' if inner else url, why)
             finally:
                 self.wire = None
+                if inner:
+                    tun.ended()
                 for app in list(self.apps.values()):
                     app.inbox.drop()
             if self.exit_code is None:
+                if inner:                          # 马上改走原来的地址
+                    time.sleep(0.5)
+                    continue
                 time.sleep(wait if i % len(urls) == 0 else 0.5)
                 wait = min(wait * 2, 15)
         return self.exit_code
@@ -807,6 +841,7 @@ def main():
               os.path.join(HERE, 'temp'), open_wechat, host, Accounts(os.path.join(HERE, 'config.json')),
               Updater(HERE, token, cfg.get('allow_update') is not False, check))
     a.allow_look = cfg.get('allow_look') is not False
+    a.tunnel = tunnel.Tunnel(HERE, urls, a.name)
     a.web = webpage.Web(a, os.path.join(HERE, 'webcache'), cfg.get('web_port', webpage.PORT) or 0)
     if cfg.get('secure'):                          # Client S：钥匙只在这台，连着主控、微信对得上才交
         import secure
@@ -818,6 +853,7 @@ def main():
     except KeyboardInterrupt:
         code = 0
     host.close()
+    a.tunnel.stop()
     logging.shutdown()
     os._exit(code or 0)                            # 微信监听的线程不等
 

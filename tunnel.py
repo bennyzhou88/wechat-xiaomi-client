@@ -4,6 +4,7 @@
 
 主控把 wxtunnel.exe 传过来（源码在主控库的 tools/wxtunnel），放在 tunnel/ 里；这里启动它，它在 127.0.0.1 开一个端口，
 连进去就到主控，别处去不了。第一次要在浏览器里点一次同意，链接经状态报给主控，在主控的配置页上点。
+主控做的安装包（new_client.py）里带着一张一次性的入网凭证 tunnel/key.txt，不用点同意；连进去一次就删，过了 set.json 的 until 也作废。
 tunnel/identity 是这台电脑自己的身份（一台一个，别复制到别的电脑，两台用同一个会互相挤掉）。
 
 连不上、断了：先走连接码里原来的地址，过一会儿再试内置的。用哪条由 agent.py 的 run() 问 url()。
@@ -25,6 +26,7 @@ from urllib.parse import urlsplit
 log = logging.getLogger('tunnel')
 FIRST_WAIT = 15               # 刚打开时最多等它这么久，等不到先走原来的路
 COOL = (60, 600)              # 断了以后隔多久再试：从 60 秒起翻倍，最多 10 分钟
+KEY_WAIT = 90                 # 带着凭证这么久还没进去：网络不通，或者凭证不能用了
 STEADY = 300                  # 连着超过这么久，算它稳，下次断了重新从 60 秒算
 LOGIN = re.compile(r'https://login\.tailscale\.com/[\w/.?=&%-]+')
 
@@ -57,6 +59,7 @@ class Tunnel:
         self.dir = os.path.join(here, 'tunnel')
         self.exe = os.path.join(self.dir, 'wxtunnel.exe')
         self.conf = os.path.join(self.dir, 'set.json')
+        self.key_file = os.path.join(self.dir, 'key.txt')
         self.master, self.name, self.clock = master_of(urls), name, clock
         self._lock = threading.RLock()
         self._proc, self._gen = None, 0            # _gen：每次开、关加一，旧的线程看到变了就不管了
@@ -111,6 +114,7 @@ class Tunnel:
                         if i == 19:
                             raise
                         time.sleep(0.3)
+            self._drop_key()                       # 主控上点的：改走点同意那条
             self._write(on=True, sha=m['sha'])
             self.start()
         return True
@@ -123,6 +127,30 @@ class Tunnel:
 
     def have(self):
         return self._read().get('sha') or '' if os.path.isfile(self.exe) else ''
+
+    # ------------------------------------------------------------ 一次性的入网凭证
+    def key(self):
+        """安装包里带的凭证；没有、过期了、用掉了 → ''。"""
+        try:
+            with open(self.key_file, encoding='utf-8') as f:
+                k = f.read().strip()
+        except (OSError, ValueError):
+            return ''
+        if time.time() < float(self._read().get('until') or 0) and re.fullmatch(r'tskey-auth-[\w-]+', k):
+            return k
+        log.warning('这个安装包过期了（只能用一天），请回主控的「被控端」页重新做一个')
+        self._drop_key()
+        return ''
+
+    def _drop_key(self):
+        with contextlib.suppress(OSError):
+            os.remove(self.key_file)
+
+    def _slow(self, gen):
+        """带着凭证一直没进去：说一声，它自己还在试。"""
+        if self._gen == gen and self.state != 'up' and os.path.exists(self.key_file):
+            self.error = '还没连进去：这台电脑的网络不通，或者安装包已经用过、过期了'
+            log.warning('内置直连%s。等几分钟还不行，请回主控重新做一个安装包', self.error)
 
     # ------------------------------------------------------------ 开关
     def start(self):
@@ -160,7 +188,13 @@ class Tunnel:
                 return ('wxm-' + re.sub(r'[^a-z0-9]+', '-', s).strip('-'))[:50]
 
     def _spawn(self):
-        return subprocess.Popen([self.exe, '-dir', self.dir, '-master', self.master, '-name', self.host()], cwd=self.dir,
+        env, key = {k: v for k, v in os.environ.items() if not k.upper().startswith(('TS_AUTH', 'TSNET_'))}, self.key()
+        if key:                                    # 用环境变量给，不写在命令行上（别的程序看得到命令行）
+            env['TS_AUTHKEY'] = key
+            t = threading.Timer(KEY_WAIT, self._slow, (self._gen,))
+            t.daemon = True
+            t.start()
+        return subprocess.Popen([self.exe, '-dir', self.dir, '-master', self.master, '-name', self.host()], cwd=self.dir, env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
@@ -204,6 +238,7 @@ class Tunnel:
             self.login = m.group(0) if m else ''
         elif t == 'up':
             self.state, self.login, self.error = 'up', '', ''
+            self._drop_key()                       # 用掉了，身份已经存下
         elif t == 'listen':
             self.port = int(d.get('port') or 0)
             log.info('内置直连准备好了')

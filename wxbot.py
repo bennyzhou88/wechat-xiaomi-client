@@ -2019,10 +2019,26 @@ class WeChat(_BaseWeChat):
         """每次发送前后：忘掉 wechatauto 记的「上次打开的是谁」，逼它看界面；发送时记着要发给谁。"""
         gui = self._gui
         gui._want, gui._current_chat, gui._last_input_box = who, None, None
+        _HANDS.look()
         try:
             yield
         finally:
             gui._want = gui._current_chat = gui._last_input_box = None
+            _HANDS.done()
+
+    def IdleSeconds(self):
+        """人有多少秒没动过这台电脑的鼠标键盘（程序自己发消息时的点击不算）。"""
+        return _HANDS.look()
+
+    def ReleaseWindow(self):
+        """发完了：微信不再压在最前面，刚才最小化的窗口照原来的样子放回去。返回放回了几个。"""
+        gui = self._gui
+        with ui_operation("放回窗口"):
+            saved, gui._blocked_minimized = list(getattr(gui, "_blocked_minimized", None) or []), []
+            gui._last_visible_ok = False                  # 下次发要重新把微信放到前面
+            with contextlib.suppress(Exception):
+                gui.restore_zorder()
+            return _put_back(saved)
 
     def _landed(self, who, text, since, wait=4.0):
         """聊天记录里有没有刚发的这句。"""
@@ -2686,6 +2702,47 @@ def _idle_seconds():
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(i)):
         return 1e9
     return ((ctypes.windll.kernel32.GetTickCount() - i.dwTime) & 0xFFFFFFFF) / 1000
+
+
+class _Hands:
+    """人最后一次动鼠标键盘是什么时候。程序自己点的也会算进系统的「最后一次输入」，要分开。"""
+
+    def __init__(self, idle=None, clock=time.time):
+        self.idle, self.clock = idle or _idle_seconds, clock
+        self.person, self.ours = 0.0, 0.0            # 人最后一次动、我们最后一次操作完
+
+    def look(self):
+        now = self.clock()
+        last = now - self.idle()
+        if last > self.ours + 0.5:
+            self.person = last
+        return max(0.0, now - self.person)
+
+    def done(self):
+        self.ours = self.clock()
+
+
+_HANDS = _Hands()
+
+
+def _put_back(windows, u=None):
+    """把最小化的窗口放回去：先放底下的、最后放最上面的；原来最大化的还是最大化。"""
+    from ctypes import wintypes
+    u, n = u or ctypes.windll.user32, 0
+
+    class Place(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("showCmd", ctypes.c_uint),
+                    ("ptMin", wintypes.POINT), ("ptMax", wintypes.POINT), ("rc", wintypes.RECT)]
+    for h in reversed(windows):
+        try:
+            if u.IsWindow(h) and u.IsIconic(h):       # 人已经自己点开的不动
+                p = Place(length=ctypes.sizeof(Place))
+                u.GetWindowPlacement(h, ctypes.byref(p))
+                u.ShowWindow(h, 9 if p.flags & 2 else 4)           # 2 = 原来是最大化的
+                n += 1
+        except Exception as e:
+            log.debug("窗口没放回去：%s", e)
+    return n
 
 
 # ---------------------------------------------------------------- 绑定指定的微信号

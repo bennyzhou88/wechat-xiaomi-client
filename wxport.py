@@ -32,6 +32,7 @@ LIVE = {
     '读消息': ('ResolveSession', 'GetNickname', 'GetGroupMembers', 'GetRecentItems', 'GetQuotedItem', 'GetHistoryText', 'MyRecallSince'),
     '取附件': ('DownloadItemMedia', 'FetchImageOriginal', 'OpenMergeImages'),
     '防撤回': ('StartRecallGuard', 'StopRecallGuard', 'GetRecalled'),
+    '让路': ('IdleSeconds', 'ReleaseWindow'),       # 人多久没动鼠标键盘；发完把挡着微信的窗口放回去
     '朋友圈': ('RefreshMoments', 'GetMoments', 'GetNewMoments', 'GetMomentInteractions'),
 }
 

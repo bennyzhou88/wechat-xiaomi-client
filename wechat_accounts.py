@@ -443,6 +443,12 @@ def _install_image_key():
     M._collect_templates = _new_templates
     _install_image_files(M)
     M._scan_aes_key = _nothing
+    persist = M._persist_key
+
+    def persist_key(self, aes_key, xor_key=None):
+        """照旧只存密钥：1.3.0.10 起连异或值存成一组，退回旧版会读不了；异或值我们从种子取，用不着存。"""
+        return persist(self, aes_key)
+    M._persist_key = persist_key
     if hasattr(M, '_scan_cfg_dword'):
         M._scan_cfg_dword = _nothing
 

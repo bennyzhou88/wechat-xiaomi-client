@@ -253,7 +253,7 @@ def install():
         from wechatauto import db as W
         if getattr(W, '_wb_fast', False):
             return True
-        if (W.PAGE_SZ, W.RESERVE_SZ, W.WeChatDB.WAL_HEADER_SZ, W.WeChatDB.WAL_FRAME_SZ, W.STAMP_VERSION) != (PAGE, TAIL, WAL_HEAD, FRAME, 3):
+        if (W.PAGE_SZ, W.RESERVE_SZ, W.WeChatDB.WAL_HEADER_SZ, W.WeChatDB.WAL_FRAME_SZ) != (PAGE, TAIL, WAL_HEAD, FRAME) or W.STAMP_VERSION not in (3, 4):
             raise ValueError('wechatauto 的库格式变了')
         page_, open_, list_, poll_, new_ = (W._decrypt_page, W.WeChatDB._open_unlocked, W.WeChatDB._message_dbs, W.Listener._poll_once,
                                             W.WeChatDB.get_new_messages)
@@ -298,6 +298,13 @@ def install():
             _here.many = True
         return got
 
+    try:
+        # 1.3.0.12 自己也有一套读 WAL 的：每次复制整个库、整库校验，比这里慢；它还会改第 1 页的页数，和这里的比对撞车。
+        # 关掉它，整库重做时走原来的合并。没提交的、上一代剩下的，_read_wal 本来就不要。
+        from wechatauto import wal_fastpath
+        wal_fastpath.scan_committed_ex = lambda *a, **k: None
+    except ImportError:
+        pass
     W._decrypt_page = _decrypt_page
     W.WeChatDB._open_unlocked = _open_unlocked
     W.WeChatDB._message_dbs = _message_dbs

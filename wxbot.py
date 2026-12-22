@@ -28,6 +28,7 @@ wxbot —— 兼容层
 """
 
 import contextlib
+import difflib
 import ctypes
 import glob
 import logging
@@ -243,7 +244,7 @@ def _install_right_chat():
         return ok and (not now or same_chat(now, name))
 
     def settle(self, who):
-        for _ in range(5):
+        for _ in range(2):                  # 以前试 5 遍：找不到时要折腾好几分钟
             opened = self.open_chat(who)
             time.sleep(1.2)
             if opened and self.get_input_box():
@@ -268,6 +269,147 @@ def _clear_box(gui):
 
 
 _install_right_chat()
+
+
+_ROW = "session_item_"           # 会话列表每一行的 AutomationId = 这个 + 聊天名
+_NOT_CHAT = ("公众号", "服务号", "订阅号", "聊天记录", "收藏", "功能", "小程序", "最近使用过的小程序", "视频号", "朋友圈", "搜索网络结果")
+_LIST_PAGES = 6                  # 看得见的没有：往下翻几屏再去搜
+
+
+def _list_row(uia, U, name):
+    """会话列表里这个聊天的那一行 → (行控件, 这一屏有哪些聊天)。一样名字的不止一个、被挡住一半的不算找到。"""
+    box = U._find_by(uia._win, lambda c: U._aid_hit(c.AutomationId, U.SESSION_LIST_AIDS), max_depth=30)
+    if box is None:
+        return None, None, []
+    rows = [(c, c.AutomationId[len(_ROW):]) for c in box.GetChildren() if (c.AutomationId or "").startswith(_ROW)]
+    hit = [c for c, n in rows if n == name] or [c for c, n in rows if same_chat(n, name)]
+    if len(hit) == 1:
+        a, r = box.BoundingRectangle, hit[0].BoundingRectangle
+        if r.top >= a.top - 4 and r.bottom <= a.bottom + 4:
+            return hit[0], box, [n for _c, n in rows]
+    return None, box, [n for _c, n in rows]
+
+
+def _open_from_list(uia, U, name, sleep=time.sleep):
+    """直接点左边会话列表里的那一行：不用搜，也不靠截图认字。打开的真是它才返回 True。"""
+    def click(row):
+        if not uia._click_ctrl(row):
+            return False
+        for _ in range(8):
+            sleep(0.25)
+            if same_chat(uia.current_chat(), name):
+                return True
+        return False
+
+    row, box, seen = _list_row(uia, U, name)
+    if row is not None:
+        return click(row)
+    if box is None:
+        return False
+    r = box.BoundingRectangle
+    x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+    for step in [120 * 40] + [-120 * 4] * _LIST_PAGES:          # 先回到最上面，再一屏一屏往下
+        uia._wheel_at(x, y, step)
+        sleep(0.5)
+        before = seen
+        row, box, seen = _list_row(uia, U, name)
+        if row is not None:
+            return click(row)
+        if box is None or (step < 0 and seen == before):         # 到底了
+            return False
+    return False
+
+
+def _install_open_chat():
+    """打开聊天（2026-12-22 实机：发给一个群找了七分钟，还点进了名字相近的服务号）。wechatauto 一上来就搜索，
+    而新版微信的搜索入口不是按钮，它认不出，只好截图认字：那条路专门跳过群，又只比名字前两个字。这里：
+    * 先在会话列表里按名字找，看不见就往下翻几屏；
+    * 列表里没有才搜索，结果要名字一样，公众号、服务号、聊天记录这些不算；
+    * 截图认字的那条也要整个名字像才点，群也认。"""
+    try:
+        from wechatauto import guia as _g
+        from wechatauto import uia_driver as U
+        cls, gui = U.WeChatUIA, _g.WeChatGUI
+        old_open, old_collect, old_button = cls.open_chat, cls._collect_results, cls._search_button
+    except Exception as e:
+        log.warning("按名字找聊天没装上，照旧用搜索：%s", e)
+        return
+    if getattr(old_open, "_wb_list", False):
+        return
+
+    def open_chat(self, keyword, index=None, section=None, retries=2):
+        try:
+            if index is None and section is None and self.ensure_window() and self._win.ClassName in U.MAIN_CLASSES:
+                if _open_from_list(self, U, keyword):
+                    return True
+                log.info("会话列表里没找到「%s」，改用搜索", keyword)
+        except Exception as e:
+            log.debug("在会话列表里找聊天时出错：%s", e)
+        return old_open(self, keyword, index=index, section=section, retries=retries)
+
+    def collect(self, keyword, settle=1.5):
+        end = time.time() + 3
+        while True:
+            got = [r for r in old_collect(self, keyword, settle)
+                   if r.get("section") not in _NOT_CHAT and same_chat(re.sub(r"[（(]\d+[）)]$", "", r["name"]), keyword)]
+            if got or time.time() >= end:
+                break
+            time.sleep(0.3)
+        for i, r in enumerate(got):
+            r["index"] = i
+        return got
+
+    def button(win):
+        return old_button(win) or U._find_by(
+            win, lambda c: c.ControlTypeName == "GroupControl" and (c.Name or "").strip() == U.SEARCH_EDIT_NAME and not cls._in_chat_scope(c))
+
+    def search(self, name):
+        """截图认字的搜索（控件树里没有搜索框时才走到）：挑整个名字最像的那一行。"""
+        uia = self._get_uia()
+        at = (uia.search_box_rect() if uia is not None else None) or self._rel_to_screen(self.search_box)
+        for _ in range(2):
+            self.wx_click(*_g.rhythm.point(at))
+            time.sleep(0.4)
+            self._input.key(_g.VK_A, ctrl=True)
+            self._input.key(_g.VK_DELETE)
+            if self.set_clipboard(name) is False:
+                return False
+            self._input.key(_g.VK_V, ctrl=True)
+            time.sleep(1.2)
+            if self._typed_into_chat_input(name):
+                return False
+            hit = best_row(self.ocr_zoomed((_g.SIDEBAR_LEFT, int(self.render_h * 0.08), self.sidebar_right, self.render_h), scale=2), name)
+            if hit:
+                x, y, w, h = hit
+                self.wx_click(*_g.rhythm.point((self.origin_x + x, self.origin_y + y, self.origin_x + x + w, self.origin_y + y + h)))
+                time.sleep(0.8)
+                return True
+        return False
+
+    open_chat._wb_list = True
+    cls.open_chat, cls._collect_results, cls._search_button = open_chat, collect, staticmethod(button)
+    gui._search_chat = search
+
+
+def best_row(rows, name):
+    """认出来的几行字 [(字, x, y, 宽, 高)] 里哪一行是这个聊天；公众号、服务号、聊天记录那几段不看，不够像返回 None。"""
+    want, skip, best = re.sub(r"\W", "", name).lower(), False, (0.0, None)
+    for t, x, y, w, h in sorted(rows, key=lambda r: (r[2], r[1])):
+        raw = (t or "").strip()
+        got = re.sub(r"\W", "", raw).lower()
+        if raw in ("联系人", "群聊", "最常使用", "最近使用", "企业微信联系人", "企业微信"):
+            skip = False
+        elif raw in _NOT_CHAT or raw.startswith(("搜索", "搜一搜")):
+            skip = True
+        elif got and not skip and "包含" not in raw:
+            cut = raw.endswith(("…", "...")) and len(got) >= max(3, len(want) // 2) and want.startswith(got)      # 名字太长，界面上截断了
+            like = 1.0 if cut or got == want else difflib.SequenceMatcher(None, got, want).ratio()
+            if like > best[0]:
+                best = (like, (x, y, w, h))
+    return best[1] if best[0] >= 0.85 else None
+
+
+_install_open_chat()
 
 
 def _install_all_screens_grab():

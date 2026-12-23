@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import wave
 
 log = logging.getLogger('assistant.voice')
@@ -30,6 +31,8 @@ _AMR = [13, 14, 16, 18, 20, 21, 27, 32, 6]
 
 _lock = threading.Lock()
 _rec = None
+IDLE = 600                                         # 这么多秒没用就把模型放掉
+_used, _timer = 0.0, None
 _install = {'running': False, 'text': '', 'error': ''}
 
 
@@ -179,6 +182,29 @@ def load_audio(path):
     return _to16k(np.concatenate(out).astype(np.float32), 8000)
 
 
+def _let_go():
+    """十分钟没有语音要转：把模型放掉（占几百 MB 内存），下次用到再读，约一两秒。"""
+    global _rec, _timer
+    with _lock:
+        _timer = None
+        left = _used + IDLE - time.monotonic()
+        if _rec is None:
+            return
+        if left > 1:
+            _later(left)
+        else:
+            _rec = None
+
+
+def _later(secs):
+    """要拿着 _lock 调。"""
+    global _timer
+    if _timer is None:
+        _timer = threading.Timer(secs, _let_go)
+        _timer.daemon = True
+        _timer.start()
+
+
 def _recognizer():
     global _rec
     if _rec is None:
@@ -210,6 +236,7 @@ def transcribe(path):
 
 def decode(a):
     """16kHz 单声道 float32 → 文字。"""
+    global _used
     if len(a) < 1600:
         return ''
     with _lock:
@@ -217,4 +244,6 @@ def decode(a):
         s = r.create_stream()
         s.accept_waveform(16000, a)
         r.decode_stream(s)
+        _used = time.monotonic()
+        _later(IDLE)
         return tidy(s.result.text)

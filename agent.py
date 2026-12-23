@@ -173,6 +173,15 @@ class Accounts:
         os.replace(self.path + '.tmp', self.path)
         log.info('主控选了管哪个微信：%s', cfg['account'] or '（不指定）')
 
+    def set_code(self, code, old):
+        """换成主控给这台的口令；old = 共用的那把连接码，留着当后备（主控那边的记录丢了也连得上）。"""
+        with open(self.path, encoding='utf-8-sig') as f:
+            cfg = json.load(f)
+        cfg.update(code=code, code_shared=old)
+        with open(self.path + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(self.path + '.tmp', self.path)
+
     @staticmethod
     def flash(account):
         import wechat_accounts as WA
@@ -218,6 +227,7 @@ class Agent:
         self.apps = {}
         self.cache = L.Cache(os.path.join(HERE, 'temp', 'have'))    # 传给主控的文件留几天，主控传回来时只说指纹
         self.wire = None
+        self.urls, self.token, self.spare, self.using = [], '', '', ''    # 主控的地址；下次连用哪把口令、不认时换哪把；这条连接用的
         self.tunnel = None                         # 内置直连（tunnel.py）：主控打开了才用
         self.web = None                            # 这台电脑上的网页（web.py），回答经这里交给它
         self.secure = None                         # Client S（secure.py 的 Secure）：开着才有
@@ -314,7 +324,7 @@ class Agent:
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
-                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True, 'web_wx': True,
+                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True, 'web_wx': True, 'own_key': self.accounts is not None,
                 'voice': voice_state(), 'tunnel': self.tunnel.view() if self.tunnel else None,
                 'update': self.updater.view() if self.updater else None}
 
@@ -389,6 +399,8 @@ class Agent:
                 return self.update(*args)
             if meth == 'tunnel' and self.tunnel:
                 return self.set_tunnel(*args)
+            if meth == 'key' and self.accounts:
+                return self.set_key(*args)
             if meth in ('files', 'file', 'screen') and not self.allow_look:
                 raise ValueError('那台的 config.json 里写了不许看文件和屏幕（allow_look）')
             if meth == 'file':
@@ -503,6 +515,15 @@ class Agent:
             raise
         log.info('收到新版 %s，等手上的活做完就换上', upgrade.read(u.here).get('ver'))
         threading.Thread(target=self._change, name='update', daemon=True).start()
+        return True
+
+    def set_key(self, nonce, body, mac):
+        """主控给这台一把自己的口令：先存好，下次连主控就用它，现在的连接不断。"""
+        now = self.using
+        new = L.unwrap_key(now, self.run_id, nonce, body, mac)
+        self.accounts.set_code(L.make_code(self.urls, new), L.make_code(self.urls, now))
+        self.token, self.spare = new, now
+        log.info('主控给了这台一把自己的口令，下次连上就用')
         return True
 
     def set_tunnel(self, op, raw='', mac='', path=''):
@@ -722,9 +743,10 @@ class Agent:
                     del self.apps[aid]
                     shutil.rmtree(app.folder, ignore_errors=True)
 
-    def run(self, urls, token):
-        """连主控，断了就重连，直到要退出。返回退出码。"""
+    def run(self, urls, token, spare=''):
+        """连主控，断了就重连，直到要退出。返回退出码。spare：主控不认 token 时换着试的那把。"""
         from websockets.sync.client import connect
+        self.urls, self.token, self.spare = list(urls), token, spare
         threading.Thread(target=self.keep_wechat, name='wechat', daemon=True).start()
         threading.Thread(target=self._tidy, name='tidy', daemon=True).start()
         i, shown, wait, tun = 0, '', 1, self.tunnel
@@ -740,7 +762,16 @@ class Agent:
             try:
                 with connect(url, max_size=L.MAX_FRAME, open_timeout=8, ping_interval=L.PING_EVERY, ping_timeout=L.PING_WAIT,
                              proxy=None) as ws:
-                    L.greet(ws, token, 'client', self.name, ver=version())
+                    use = self.token
+                    try:
+                        L.greet(ws, use, 'client', self.name, ver=version())
+                    except L.LinkError:
+                        if self.spare:             # 这把不认：下次换另一把
+                            self.token, self.spare = self.spare, use
+                        raise
+                    self.using = use
+                    if self.updater is not None:   # 主控按这条连接的口令签名
+                        self.updater.token = use
                     self.up_at = time.time()
                     self.wire, self.hub, shown, wait = L.Wire(ws, zip=True, cache=self.cache), url, '', 1
                     threading.Thread(target=self._settle, name='settle', daemon=True).start()
@@ -818,6 +849,10 @@ def main():
     setup_logging()
     log.info('被控端 %s 启动', version())
     urls, token = L.read_code(cfg.get('code'))
+    spare = ''
+    if cfg.get('code_shared'):
+        with contextlib.suppress(ValueError):
+            spare = L.read_code(cfg['code_shared'])[1]
     if cfg.get('rhythm'):
         os.environ.setdefault('WECHATAUTO_RHYTHM', str(cfg['rhythm']))
 
@@ -849,7 +884,7 @@ def main():
         threading.Thread(target=a.vault_loop, name='vault', daemon=True).start()
     a.web.start()
     try:
-        code = a.run(urls, token)
+        code = a.run(urls, token, spare)
     except KeyboardInterrupt:
         code = 0
     host.close()

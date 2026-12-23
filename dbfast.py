@@ -247,6 +247,31 @@ def _poll(W, orig, li):
     return None
 
 
+def gate(db, st, run, clock=time.monotonic):
+    """防撤回每两秒把每个聊天重读一遍（v2026.12.23.7 量到占机器人三成多 CPU）：库没变就不读，变了只读变的分片，SWEEP 秒全看一遍兜底。
+    st 由调用的留着（一个 dict）；run() 真去读。返回 run 的结果，没读返回 0。"""
+    if not hasattr(db, '_message_dbs'):
+        return run()
+    now = clock()
+    sig = {rel: _stat(db, rel) for rel in db._message_dbs()}
+    if now - st.get('at', -SWEEP) >= SWEEP:
+        st.update(at=now, seen={})
+    todo = {rel for rel, s in sig.items() if st['seen'].get(rel) != s}
+    if not todo:
+        return 0
+    _here.only, _here.stale = todo, False
+    try:
+        got = run()
+    finally:
+        _here.only = None
+    if not _here.stale:                              # 用了旧副本：下一轮再读
+        for rel in todo:
+            s = _read_stamp(os.path.join(db.workdir, rel.replace(os.sep, '__')) + '.stamp')
+            if s is not None and s[1] == sig[rel]:
+                st['seen'][rel] = sig[rel]
+    return got
+
+
 def install():
     """换掉 wechatauto 的三处。装过就不再装；wechatauto 换了版本、对不上就不装，照旧能用。"""
     try:

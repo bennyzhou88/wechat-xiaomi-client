@@ -2276,6 +2276,8 @@ class WeChat(_BaseWeChat):
             from wechatauto.recall import RecallGuard
 
             guard = RecallGuard(self._db, downloader=self._media, **kwargs)
+            scan, seen, db = guard.scan_now, {}, self._db
+            guard.scan_now = lambda users=None: scan(users) if users is not None else dbfast.gate(db, seen, scan)   # 库没变就不重读
             guard.watch(self._listener, users=users, backfill=int(backfill or 0))
         except Exception as e:
             wxlog.warning("RecallGuard 启动失败: %s" % e)

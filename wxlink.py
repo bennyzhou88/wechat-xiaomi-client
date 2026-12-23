@@ -37,6 +37,7 @@ PING_EVERY, PING_WAIT = 20, 90         # 隔多久问一声、多久没回音才
                                        # 20 秒等不到很常见（2026-12-18 实机：49 秒断一次，图片永远传不完），别改小
 MAX_FILE = 500 * 1024 * 1024
 MAX_FRAME = 96 * 1024 * 1024           # 一次翻几千条聊天记录的 json 可能有十几 MB
+FIRST_FRAME = 64 * 1024                # 口令没对上之前只收这么大：以前谁都能让这边先吃下 96 MB（2026-12-23）
 
 
 class LinkError(RuntimeError):
@@ -101,8 +102,41 @@ def greet(ws, token, role, name='', app='', ver=''):
     return back
 
 
+def open_up(ws):
+    """口令对上了：这条连接以后可以收大的。"""
+    p = getattr(ws, 'protocol', None)
+    for k in ('max_message_size', 'max_size'):         # websockets 新、旧版的名字
+        if hasattr(p, k):
+            setattr(p, k, MAX_FRAME)
+
+
+WRONG = '口令不对，用主控配置页上最新的连接码'
+AGAIN = '主控上这台已经有自己的口令了。这台重装过的话：到主控的「被控端」页，在这台后面点「允许重新连」'
+
+
+def _pad(token, run, nonce):
+    return hmac.new(token.encode(), ('key\n%s\n%s' % (run, nonce)).encode(), hashlib.sha256).digest()
+
+
+def wrap_key(token, run, new):
+    """主控发给被控端一把新口令：用现在这把加密、签名（局域网里这条线是明文的）。"""
+    nonce = secrets.token_hex(16)
+    raw = new.encode()
+    if len(raw) != 32:
+        raise ValueError('口令长度不对')
+    body = bytes(a ^ b for a, b in zip(raw, _pad(token, run, nonce))).hex()
+    return nonce, body, _mac(token, 'key', run, nonce, body)
+
+
+def unwrap_key(token, run, nonce, body, mac):
+    if not hmac.compare_digest(str(mac), _mac(token, 'key', run, nonce, body)):
+        raise ValueError('签名不对，没有换口令')
+    return bytes(a ^ b for a, b in zip(bytes.fromhex(body), _pad(token, run, nonce))).decode()
+
+
 def welcome(ws, token):
-    """hub 这一方。认不出来就告诉对方原因，返回 None。token 也可以是 token(对方报的身份) → 口令（各有各的口令时）。"""
+    """hub 这一方。认不出来就告诉对方原因，返回 None。token 也可以是 token(对方报的身份) → 口令、或者几把都认的列表。
+    对上的那把放在返回的 '_token' 里；token() 可以往身份里写 '_why'：不认时告诉对方的话。"""
     nonce = secrets.token_hex(16)
     ws.send(json.dumps({'proto': PROTO, 'nonce': nonce}))
     try:
@@ -110,16 +144,25 @@ def welcome(ws, token):
         assert isinstance(d, dict)
     except Exception:
         return None
+    for k in ('_token', '_why'):
+        d.pop(k, None)
     if callable(token):
         token = token(d) or ''
-    good = _mac(token, 'in', d.get('proto'), d.get('role'), d.get('name'), d.get('app'), nonce, d.get('nonce'))
-    if not token or not hmac.compare_digest(str(d.get('mac')), good):
-        ws.send(json.dumps({'ok': False, 'why': '口令不对，用主控配置页上最新的连接码'}))
+    said, hit = str(d.get('mac')).encode(), None
+    for t in token if isinstance(token, (list, tuple)) else [token]:
+        good = _mac(t, 'in', d.get('proto'), d.get('role'), d.get('name'), d.get('app'), nonce, d.get('nonce'))
+        if t and hmac.compare_digest(said, good.encode()):
+            hit = t
+            break
+    if hit is None:
+        ws.send(json.dumps({'ok': False, 'why': d.get('_why') or WRONG}))
         return None
     if d.get('proto') != PROTO:
         ws.send(json.dumps({'ok': False, 'why': '两边的版本对不上，把旧的那边更新一下'}))
         return None
-    ws.send(json.dumps({'ok': True, 'mac': _mac(token, 'out', nonce, d['nonce'])}))
+    open_up(ws)
+    d['_token'] = hit
+    ws.send(json.dumps({'ok': True, 'mac': _mac(hit, 'out', nonce, d['nonce'])}))
     return d
 
 

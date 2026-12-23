@@ -322,31 +322,9 @@ def _open_from_list(uia, U, name, sleep=time.sleep):
 
 def _blind(uia, U):
     """微信主窗口还在，里面的控件整片没了：会话列表、左边那排图标都读不到（2026-12-23 实机：点开原图以后就这样，
-    一直没自己回来，两个多小时一条都发不出去；窗口看着是好的）。"""
+    窗口看着是好的，收起再放回来、重开被控端都没用，只有重开微信）。"""
     return uia._win.ClassName in U.MAIN_CLASSES and U._find_by(
         uia._win, lambda c: U._aid_hit(c.AutomationId, U.SESSION_LIST_AIDS) or (c.ClassName or "") == U.MAIN_TAB_BAR_CLS, max_depth=30) is None
-
-
-def _wake_controls(uia, U, show=None, sleep=time.sleep, clock=time.time):
-    """把微信窗口收起再放回来，让它重新给出控件；不碰微信内存。一分钟最多一次。返回控件回来没有。"""
-    if clock() - getattr(uia, "_wb_woke", 0) < 60:
-        return False
-    uia._wb_woke, hwnd = clock(), uia._win.NativeWindowHandle
-    if show is None:
-        from wechatauto.guia import _restore_keep_maximize
-        user32 = ctypes.windll.user32
-        show = lambda up: _restore_keep_maximize(user32, hwnd) if up else user32.ShowWindow(hwnd, 6)          # noqa: E731
-    show(False)
-    sleep(0.8)
-    show(True)
-    for _ in range(6):
-        sleep(0.8)
-        uia._win = None
-        if uia.ensure_window() and not _blind(uia, U):
-            log.info("微信的控件没了，把窗口收起再放回来以后好了")
-            return True
-    log.warning("微信的控件没了，收起再放回来也没用：在那台电脑上把微信退出重开就好")
-    return False
 
 
 def _install_open_chat():
@@ -369,7 +347,7 @@ def _install_open_chat():
     def open_chat(self, keyword, index=None, section=None, retries=2):
         try:
             if index is None and section is None and self.ensure_window() and self._win.ClassName in U.MAIN_CLASSES:
-                if _blind(self, U) and not _wake_controls(self, U):
+                if _blind(self, U):
                     return False
                 if _open_from_list(self, U, keyword):
                     return True
@@ -419,7 +397,22 @@ def _install_open_chat():
                 return True
         return False
 
+    old_gui_open = gui.open_chat
+
+    def gui_open(self, name, *a, **kw):
+        uia = self._get_uia()
+        try:
+            gone = uia is not None and uia.ensure_window() and _blind(uia, U)
+        except Exception as e:
+            log.debug("看微信的控件在不在时出错：%s", e)
+            gone = False
+        if gone:                             # 截图认字也没法核对开着的是谁：不试了，以前每条要折腾两分多钟
+            log.error("打不开「%s」：微信界面的控件没了，现在发不了消息，在那台电脑上把微信退出重开就好", name)
+            return False
+        return old_gui_open(self, name, *a, **kw)
+
     open_chat._wb_list = True
+    gui.open_chat = gui_open
     cls.open_chat, cls._collect_results, cls._search_button = open_chat, collect, staticmethod(button)
     gui._search_chat = search
 

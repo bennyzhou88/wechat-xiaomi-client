@@ -342,7 +342,7 @@ def report(agent, here=None):
             bad.append('电脑锁屏了，发不了消息')
     if not st['ready']:
         bad.append('微信没接上：' + st['why'])
-    if any(n == '界面控件' and '聊天列表 没有' in v and '图标 没有' in v for _k, n, v in rows):
+    if any(n == '界面控件' and 'mmui' in v and '聊天列表 没有' in v and '图标 没有' in v for _k, n, v in rows):       # 微信刚重开、还没动过它时是 Qt 的空壳，一用就好
         bad.append('微信界面的控件没了，发不了消息：在那台电脑上把微信退出重开')
     if mem.percent >= 92:
         bad.append('内存快用完了（%d%%）' % mem.percent)

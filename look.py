@@ -210,6 +210,23 @@ def _wechat():
     return '；'.join(out) or '没找到微信窗口'
 
 
+def _controls():
+    """程序认得出微信界面上哪些东西：聊天列表都没有 = 发不出去，多半要重开微信。只看，不点。"""
+    import uiautomation
+    import wechat_accounts as WA
+    from wechatauto import uia_driver as U
+    out = []
+    with uiautomation.UIAutomationInitializerInThread():
+        for _pid, (h, _r) in WA.main_windows().items():
+            win = uiautomation.ControlFromHandle(h)
+            has = lambda f: U._find_by(win, f, max_depth=30, deadline=time.monotonic() + 5) is not None          # noqa: E731
+            got = [('聊天列表', has(lambda c: U._aid_hit(c.AutomationId, U.SESSION_LIST_AIDS))),
+                   ('左边的图标', has(lambda c: (c.ClassName or '') == U.MAIN_TAB_BAR_CLS)),
+                   ('输入框', has(lambda c: U._aid_hit(c.AutomationId, U.CHAT_INPUT_AIDS)))]
+            out.append('%s（%s，里面一层 %d 个）' % ('，'.join(n + (' 有' if ok else ' 没有') for n, ok in got), win.ClassName, len(win.GetChildren())))
+    return '；'.join(out) or '没找到微信窗口'
+
+
 def _front():
     import psutil
     u = ctypes.windll.user32
@@ -306,6 +323,7 @@ def report(agent, here=None):
     put('微信', '接上了吗', lambda: ('好，监听 %d 个聊天' % st['listen']) if st['ready'] else st['why'])
     put('微信', '最近收发', lambda: '收到 %s，发出 %s' % tuple(span(time.time() - t) + '前' if t else '这次启动后还没有' for t in (st['last_in'], st['last_out'])))
     put('微信', '窗口', _wechat)
+    put('微信', '界面控件', _controls)
     put('电脑', '系统', lambda: '%s，Python %s，开机 %s' % (platform.platform(), platform.python_version(), span(time.time() - psutil.boot_time())))
     put('电脑', '锁屏', lambda: '锁着' if locked() else '没锁')
     put('电脑', '最前面的窗口', _front)

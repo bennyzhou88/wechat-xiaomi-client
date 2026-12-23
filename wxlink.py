@@ -342,9 +342,21 @@ ZIP = b'Z'                             # 压缩过的 J（被控端回的大答�
 ZIP_MIN = 16 * 1024
 
 
+UNZIP_MAX = 256 * 1024 * 1024          # 解开后最多这么大：几 KB 的压缩内容能解成几个 G，把这边撑爆（2026-12-23）
+
+
+def unzip(data, limit=UNZIP_MAX):
+    """解压，超过 limit 就不要了。"""
+    d = zlib.decompressobj()
+    out = d.decompress(bytes(data), limit)
+    if d.unconsumed_tail:
+        raise LinkError('对方发来的内容解开后太大，没有收')
+    return out
+
+
 def json_of(kind, body):
     """J / Z 帧的内容 → json 的字节。"""
-    return zlib.decompress(bytes(body)) if kind == ZIP else bytes(body)
+    return unzip(body) if kind == ZIP else bytes(body)
 
 
 class Wire:

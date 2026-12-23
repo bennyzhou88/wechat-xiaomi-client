@@ -320,6 +320,45 @@ def _open_from_list(uia, U, name, sleep=time.sleep):
     return False
 
 
+def _half_blind(uia, U):
+    """微信的控件只剩右半边：聊天框读得到、左边的会话列表没了 → 聊天框左边的横坐标，不是这样返回 None。"""
+    if not uia.ensure_window() or uia._win.ClassName not in U.MAIN_CLASSES:
+        return None
+    if U._find_by(uia._win, lambda c: U._aid_hit(c.AutomationId, U.SESSION_LIST_AIDS), max_depth=30) is not None:
+        return None
+    box = uia._chat_input()
+    return box.BoundingRectangle.left if box is not None else None
+
+
+def _open_from_screen(gui, uia, left, name, sleep=time.sleep):
+    """会话列表的控件没了，看画面找这个聊天的那一行点开（2026-12-23 实机：点开原图以后控件一直没回来，
+    而截图认字按窗口的固定比例算列表有多宽，窗口窄时名字被裁掉一半，两个多小时一条都发不出去）。
+    列表到哪里为止看聊天框在哪里；点完看聊天框上的名字，真是它才返回 True。"""
+    gui.ensure_visible()
+    gui.use_window(gui.main_hwnd)
+    gui._update_render_rect()
+    if same_chat(uia.current_chat(), name):
+        return True
+    right = left - 12 - gui.origin_x
+    if right < 160:                          # 窄得只剩聊天那一栏
+        return False
+    x0, top = gui.origin_x + right // 2, gui.origin_y + gui.render_h // 2
+    for step in [0, 120 * 40] + [-120 * 4] * _LIST_PAGES:
+        if step:
+            uia._wheel_at(x0, top, step)
+            sleep(0.5)
+        hit = best_row(gui.ocr_zoomed((0, int(gui.render_h * 0.08), right, gui.render_h), scale=2), name)
+        if hit:
+            x, y, w, h = hit
+            gui.wx_click(gui.origin_x + x + w // 2, gui.origin_y + y + h // 2)
+            for _ in range(8):
+                sleep(0.25)
+                if same_chat(uia.current_chat(), name):
+                    return True
+            return False
+    return False
+
+
 def _install_open_chat():
     """打开聊天（2026-12-22 实机：发给一个群找了七分钟，还点进了名字相近的服务号）。wechatauto 一上来就搜索，
     而新版微信的搜索入口不是按钮，它认不出，只好截图认字：那条路专门跳过群，又只比名字前两个字。这里：
@@ -386,7 +425,24 @@ def _install_open_chat():
                 return True
         return False
 
+    old_gui_open = gui.open_chat
+
+    def gui_open(self, name, *a, **kw):
+        try:
+            uia = self._get_uia()
+            left = _half_blind(uia, U) if uia is not None else None
+            if left is not None:
+                ok = _open_from_screen(self, uia, left, name)
+                log.info("会话列表的控件没了，看画面找「%s」：%s", name, "打开了" if ok else "没找到")
+                if ok:
+                    self._current_chat = name
+                    return True
+        except Exception as e:
+            log.warning("看画面找聊天时出错：%s", e)
+        return old_gui_open(self, name, *a, **kw)
+
     open_chat._wb_list = True
+    gui.open_chat = gui_open
     cls.open_chat, cls._collect_results, cls._search_button = open_chat, collect, staticmethod(button)
     gui._search_chat = search
 

@@ -32,6 +32,8 @@ PORTS = 10                             # 被占了往后试几个
 COOKIE = 'wbp'
 WAIT = 60                              # 等主控回答最多几秒
 MAX_BODY = 60 * 1024 * 1024
+OPENING = 150                          # Client S：刚解开以后多少秒内，进不去就写「正在打开」，自己刷新
+PW_IDLE = 12 * 3600                    # Client S：输过密码的浏览器多久没用要重新输
 MAX_PICS = 3000                        # 看过的图片最多存几张
 _PASS_HEADERS = ('content-type', 'content-disposition', 'x-wb-version', 'cache-control')
 
@@ -52,7 +54,7 @@ def brand(page, secure=False):
 
 def login_page(name, bad=False, secure=False, why=''):
     """没认上微信时看到的页：写明为什么，可以再试、换微信。"""
-    t = html.escape(name or '被控端') + '<br>不用密码：这台电脑上登录着绑定的微信就能打开。'
+    t = html.escape(name or '被控端') + ('<br>不用密码：这台电脑上登录着绑定的微信就能打开。' if not secure else '<br>先登录绑定的微信，再输密码。')
     if secure:
         t += '<br><span style="color:#b26a00">保密：你的数据在主控上是加密存放的，钥匙只在这台电脑上。</span>'
     note = '验证失败' + ('：' + why if why else '') if bad else ''
@@ -67,7 +69,54 @@ def login_page(name, bad=False, secure=False, why=''):
             ).replace('@APP@', app_name(secure)).replace('@T@', t).replace('@BAD@', '<div class="bad">%s</div>' % html.escape(note) if note else '').encode('utf-8')
 
 
-def wechat_page(got, note='', who=''):
+_PW_LOOK = ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">@META@<title>微小秘S</title>'
+            '<style>body{margin:0;font-family:"Microsoft YaHei",sans-serif;background:#f5f5f5;display:flex;align-items:center;justify-content:center;min-height:100vh;color:#191919}'
+            '.box{background:#fff;padding:30px 34px;border-radius:12px;width:330px}h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:16px 0 6px}'
+            'p{color:#666;font-size:13.5px;line-height:1.7;margin:6px 0 14px}label{display:block;font-size:13.5px;margin:0 0 5px}'
+            'input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;font-size:15px;border:1px solid #ddd;border-radius:8px;margin:0 0 12px}'
+            'input:focus{outline:2px solid #07c160;border-color:#07c160}button{width:100%;padding:10px;font-size:15px;border:0;border-radius:8px;background:#07c160;color:#fff;cursor:pointer}'
+            '.bad{color:#c0392b;font-size:14px;margin:0 0 12px}.warn{color:#a35b00}a{color:#576b95;font-size:13.5px}.foot{display:flex;justify-content:space-between;margin:16px 0 0}</style></head>'
+            '<body><div class="box"><h1>微小秘S</h1><p>@WHO@</p>@BODY@</div></body></html>')
+
+
+def password_page(kind, who='', note='', reset_at=0, back=False):
+    """Client S 的密码页。kind：safe 密码和保密 / off 关掉保密 / left 关好了 / ask 登录 / set 第一次设 / reset 忘了重设 / restore 换了电脑找回 / nospare 以前没设过密码 / wait 正在解开。"""
+    esc = html.escape
+    pw = lambda name, label, auto: '<label for="%s">%s</label><input type="password" id="%s" name="%s" autocomplete="%s" maxlength="200" required%s>' % (    # noqa: E731
+        name, label, name, name, auto, ' autofocus' if name != 'again' else '')
+    foot = '<div class="foot">%s<a href="/__wechat">选微信</a></div>'
+    rule = '至少 10 位，不能全是数字。'
+    keep = '<p class="warn">密码只在这台电脑上核对，管主控的人看不到，也没法替你重设。<b>密码忘了、这台电脑又坏了，数据就谁都找不回来。</b>别用微信发给别人。</p>'
+    form = lambda act, inner, btn: '<form method="post" action="/__pw"><input type="hidden" name="act" value="%s">%s<button type="submit">%s</button></form>' % (act, inner, btn)      # noqa: E731
+    if kind == 'left':
+        body = '<h2>保密已经关掉</h2><p>这台变回普通的微小秘，程序正在重启。大约半分钟后<a href="/">打开主页</a>，以后只认微信，不用输密码。</p>'
+    elif kind == 'safe':
+        body = ('<h2>密码和保密</h2><p>你不在线时，你的数据在主控上锁着，只有你能打开；你在线时，管主控的人看得到。</p>'
+                '<p><a href="/__forgot">换一个密码</a></p><p><a href="/__off">关掉保密，变回普通的微小秘</a></p>' + foot % '<a href="/">回主页</a>')
+    elif kind == 'off':
+        body = ('<h2>关掉保密</h2><p class="warn">关掉以后，主控上的数据<b>不再加密</b>，你不在线时，管主控的人也能打开看。打开网页也不用密码了，只认微信。</p>'
+                '<p>数据都留着，不会丢。以后想再开，双击「开启ClientS.bat」，再请管主控的人点一下「设成 Client S」。</p>@BAD@' +
+                form('off', pw('password', '输密码确认', 'current-password'), '关掉保密') + foot % '<a href="/__safe">不关了</a>')
+    elif kind == 'wait':
+        body = '<h2>正在打开你的数据…</h2><p>大约要半分钟，这一页会自己刷新。</p>'
+    elif kind == 'nospare':
+        body = '<h2>这台电脑没有钥匙</h2><p>你的数据在主控上锁着。以前没设过密码，要用备份文件恢复：双击被控端文件夹里的「恢复保密钥匙.bat」。或者回到原来那台电脑，打开网页设好密码再来。</p>' + foot % ''
+    elif kind == 'restore':
+        body = '<h2>换了电脑？输密码找回</h2><p>微信对上了。输你以前设的密码，这台电脑就能用回原来的数据。</p>@BAD@' + form('restore', pw('password', '密码', 'current-password'), '找回') + foot % ''
+    elif kind == 'set':
+        body = '<h2>设一个密码</h2><p>以后打开这个网页，要登录着这个微信，再输密码。换电脑、重装系统也靠它找回数据。%s</p>%s@BAD@' % (rule, keep) + \
+            form('set', pw('password', '新密码', 'new-password') + pw('again', '再输一次', 'new-password'), '设好，进入')
+    elif kind == 'reset':
+        body = '<h2>重设密码</h2><p>钥匙还在这台电脑上，微信也对得上，可以直接换一个新的，数据不会丢。%s</p>%s@BAD@' % (rule, keep) + \
+            form('reset', pw('password', '新密码', 'new-password') + pw('again', '再输一次', 'new-password'), '换成新的，进入') + foot % '<a href="/">想起来了，回去登录</a>'
+    else:
+        body = ('@BAD@' + form('login', pw('password', '密码', 'current-password'), '进入') + foot % '<a href="/__forgot">忘了密码</a>' +
+                ('<p style="margin:12px 0 0">密码是 %s 设的。不是你设的，就点「忘了密码」换掉。</p>' % time.strftime('%Y-%m-%d %H:%M', time.localtime(reset_at)) if reset_at else ''))
+    return (_PW_LOOK.replace('@META@', '<meta http-equiv="refresh" content="6">' if kind == 'wait' else '').replace('@BODY@', body)
+            .replace('@BAD@', '<div class="bad" role="alert">%s</div>' % esc(note) if note else '').replace('@WHO@', esc(who or '被控端'))).encode('utf-8')
+
+
+def wechat_page(got, note='', who='', secure=False):
     """「选这台电脑上的微信」：这台开着的几个微信，点一个就用它（被控端会重启一下）。"""
     rows = ''
     for a in (got or {}).get('accounts') or []:
@@ -88,8 +137,8 @@ def wechat_page(got, note='', who=''):
             'button{border:0;border-radius:8px;background:#07c160;color:#fff;cursor:pointer;font-size:14px}small{color:#07c160}'
             '.note{color:#07c160;font-size:14px}</style></head><body><div class="box"><h1>选这台电脑上的微信</h1>'
             '<p>给@WHO@换一个微信用，选了以后这边的程序会重启一下，十几秒后再刷新。想打开另一个微小秘的网页，不是在这里选：双击它自己文件夹里的「打开网页.bat」。</p>@NOTE@@ROWS@'
-            '<p style="text-align:center;margin-top:16px"><a href="/" style="color:#07c160">回去</a></p></div></body></html>'
-            ).replace('@NOTE@', '<div class="note">%s</div>' % html.escape(note) if note else '').replace('@WHO@', '「%s」' % html.escape(who) if who else '微小秘').replace('@ROWS@', rows).encode('utf-8')
+            '<p style="text-align:center;margin-top:16px">@SAFE@<a href="/" style="color:#07c160">回去</a></p></div></body></html>'
+            ).replace('@SAFE@', '<a href="/__safe" style="color:#07c160">密码和保密</a>　' if secure else '').replace('@NOTE@', '<div class="note">%s</div>' % html.escape(note) if note else '').replace('@WHO@', '「%s」' % html.escape(who) if who else '微小秘').replace('@ROWS@', rows).encode('utf-8')
 
 
 class Web:
@@ -98,12 +147,36 @@ class Web:
         self._wait = {}
         self._lock = threading.Lock()
         self._server = None
+        self._in = {}                              # Client S：输过密码的浏览器 {记号的指纹: 上次用的时间}，只在内存里
         os.makedirs(os.path.join(folder, 'pics'), exist_ok=True)
 
     @property
     def cookie(self):
         """浏览器的登录记录不分端口：几个被控端要用不同的名字，不然登录一个就把另一个顶掉。"""
         return COOKIE if self.port == PORT else COOKIE + str(self.port)
+
+    # ------------------------------------------------------------ Client S：输过密码没有
+    def let_in(self):
+        t, now = secrets.token_urlsafe(32), time.monotonic()
+        with self._lock:
+            self._in = {k: v for k, v in self._in.items() if now - v < PW_IDLE}
+            self._in[hashlib.sha256(t.encode()).hexdigest()] = now
+        return t
+
+    def is_in(self, t):
+        if not t:
+            return False
+        k, now = hashlib.sha256(t.encode()).hexdigest(), time.monotonic()
+        with self._lock:
+            if now - self._in.get(k, -PW_IDLE) >= PW_IDLE:
+                self._in.pop(k, None)
+                return False
+            self._in[k] = now
+            return True
+
+    def all_out(self):
+        with self._lock:
+            self._in = {}
 
     def _ports(self):
         """先试上次用的，再从设置的端口往后试。"""
@@ -286,9 +359,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._go()
 
     def _token(self):
+        return self._cookie(self.web.cookie)
+
+    def _cookie(self, name):
         try:
             c = http.cookies.SimpleCookie(self.headers.get('Cookie', ''))
-            name = self.web.cookie
             return c[name].value if name in c else ''
         except http.cookies.CookieError:
             return ''
@@ -315,9 +390,70 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         a = self.web.agent
         if not a.wechat_now():
             return '这台电脑的微信没登录，或者还没接好'
-        if getattr(a, 'secure', None) is not None and a.my_key() is None:      # Client S：要是绑定钥匙的那个
-            return '这台电脑没有登录绑定的微信'
+        s = getattr(a, 'secure', None)
+        if s is not None and not s.need and a.my_key() is None:      # Client S：要是绑定钥匙的那个（换了电脑、等着输密码的另算）
+            return s.error or ('正在和主控核对，过几秒刷新' if s.empty() else '这台电脑没有登录绑定的微信')
         return ''
+
+    # ------------------------------------------------------------ Client S 的密码
+    def _pw_page(self, kind, note='', cookie=None):
+        a = self.web.agent
+        d = a.secure.pw() or {}
+        h = {'Cache-Control': 'no-store'}
+        if cookie is not None:
+            h['Set-Cookie'] = cookie
+        self._send(200, password_page(kind, getattr(a, 'name', ''), note, d.get('at') or 0), headers=h)
+
+    def _gate(self):
+        """要先过哪一关：restore / nospare / set / ask；都过了 → ''。"""
+        s = self.web.agent.secure
+        if s.need:
+            return 'restore' if s.spare else 'nospare'
+        if s.pw() is None:
+            return 'set'
+        return '' if self.web.is_in(self._cookie(self.web.cookie + 's')) else 'ask'
+
+    def _password(self, body):
+        """密码页交上来的。对了 → 发记号，回主页。密码不记日志、不传给主控。"""
+        web, a = self.web, self.web.agent
+        s = a.secure
+        f = {k: v[0] for k, v in urllib.parse.parse_qs(body.decode('utf-8', 'replace'), keep_blank_values=True).items()}
+        act, pw, at = f.get('act'), f.get('password') or '', self._gate()
+        page = {'login': 'ask', 'set': 'set', 'reset': 'reset', 'restore': 'restore', 'off': 'off'}.get(act)
+        try:
+            if act == 'login' and at in ('ask', ''):
+                s.check_password(pw)
+            elif act == 'off' and at == '':        # 要登录着，再输一遍密码
+                s.check_password(pw)
+                a.leave_secure()
+                web.all_out()
+                return self._pw_page('left')
+            elif act == 'restore' and at == 'restore':
+                s.recover(pw, a.my_wxid())
+                a.vault_at = time.monotonic()
+                log.info('用密码找回了保密钥匙')
+            elif (act == 'set' and at == 'set') or (act == 'reset' and at in ('ask', '')):
+                if pw != f.get('again'):
+                    raise RuntimeError('两次输的不一样')
+                s.set_password(pw)
+                web.all_out()                      # 换了密码：别的浏览器都要重新输
+                log.info('保密密码：%s', '设好了' if act == 'set' else '重设了')
+            else:
+                return self._pw_page(at or 'ask')
+        except RuntimeError as e:
+            return self._pw_page(page, str(e))
+        a.vault_kick.set()                         # 马上去主控交一次（换了的那份也跟着送过去）
+        self.send_response(303)
+        self.send_header('Location', '/')
+        self.send_header('Set-Cookie', '%ss=%s; Path=/; HttpOnly; SameSite=Strict' % (web.cookie, web.let_in()))
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def _opening(self):
+        """Client S：数据刚在主控解开，那一套还没起来（或者正在解）。"""
+        a = self.web.agent
+        at = getattr(a, 'vault_at', None)
+        return getattr(a, 'secure', None) is not None and at is not None and time.monotonic() - at < OPENING
 
     def _enter(self):
         """认微信：主控核对这台接着的是不是绑定的那个。行 → 登录用的 cookie；不行 → None（已经回了登录页）。"""
@@ -325,6 +461,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         r = web.ask({'op': 'wx', 'stamp': web.stamp()})
         if not r or not r[0].get('ok') or not r[0].get('token'):
             why = '要登录绑定的微信「%s」' % r[0]['wx'] if r and r[0].get('why') == 'wx' else ''
+            if not why and self._opening():
+                self._pw_page('wait')
+                return None
             self._login(True, clear=True, why=why)
             return None
         web.keep_shell(r[0].get('stamp'), r[1])
@@ -367,7 +506,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             got = acc.list()
         except Exception as e:
             got, note = {}, note or '读不到这台的微信：%s' % e
-        return self._send(200, wechat_page(got, note, getattr(a, 'name', '')), headers={'Cache-Control': 'no-store'})
+        return self._send(200, wechat_page(got, note, getattr(a, 'name', ''), getattr(a, 'secure', None) is not None), headers={'Cache-Control': 'no-store'})
 
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
@@ -395,6 +534,23 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if bare in ('/', '/__login', '/__logout'):
                 return self._login(True, clear=True, why=why)
             return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
+        if getattr(web.agent, 'secure', None) is not None:       # Client S：微信对上了，还要输密码
+            if bare == '/__logout':
+                web.all_out()
+            elif bare == '/__pw' and self.command == 'POST':
+                return self._password(body)
+            else:
+                at = self._gate()
+                if at:
+                    if bare == '/__forgot' and at == 'ask':
+                        return self._pw_page('reset')
+                    if bare in ('/', '/__login', '/__forgot', '/__pw', '/__safe', '/__off'):
+                        return self._pw_page(at)
+                    return self._send(401, b'{"error":"\\u9a8c\\u8bc1\\u5931\\u8d25"}', 'application/json', {'X-WB-Panel': 'auth'})
+                if bare in ('/__forgot', '/__pw'):
+                    return self._pw_page('reset')          # 登录着也能改密码
+                if bare in ('/__safe', '/__off'):
+                    return self._pw_page(bare[3:])
         if bare == '/__login' and self.command == 'POST':
             cookie = self._enter()
             if cookie is None:

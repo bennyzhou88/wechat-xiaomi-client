@@ -12,4 +12,6 @@ requirements.installed.txt
 *.wbkey
 secure.bin
 secure.bin.tmp
+secure.pw
+secure.pw.tmp
 *.wbs

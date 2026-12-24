@@ -6,7 +6,10 @@ Client S（保密版被控端）的钥匙。
   存在 secure.bin。以后这台电脑登录的不是这个微信，就不交钥匙，网页也打不开。
 * 交钥匙：连着主控时，每分钟把钥匙交一次给主控，主控拿它解开放在那边的数据；断了、不交了，主控就锁回去。
   交的时候先向主控要一个临时公钥，钥匙用它加密再发（线路上看不到钥匙）。
-* 钥匙丢了（电脑坏了、重装系统、换 Windows 用户），主控上的数据谁都解不开。所以要备份：
+* 密码（2026-12-25，用户定的「微信 + 密码」）：打开网页要登录着绑定的微信，再输密码。密码只在这台核对，不传出去。
+  钥匙另外用密码锁一份（secure.pw），主控也存一份锁着的：换了电脑、重装了系统，登录同一个微信、输这个密码就把钥匙找回来。
+  忘了密码：钥匙还在这台的话，登录着绑定的微信就能重设；这台也坏了就谁都找不回来（主控没有钥匙，帮不了）。
+* 钥匙丢了、密码也忘了，主控上的数据谁都解不开。也可以另外备份一份：
     python secure.py backup            备份（要设一个密码，备份文件自己保管好）
     python secure.py restore 文件       用备份恢复
     python secure.py on / off          开 / 关 Client S（写进 config.json 的 secure）
@@ -14,6 +17,8 @@ Client S（保密版被控端）的钥匙。
 import base64
 import ctypes
 import getpass
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -25,6 +30,12 @@ FILE = 'secure.bin'
 BACKUP_FORMAT = 'wbs1'
 BACKUP_ITERS = 400000
 LABEL = 'client S · 保密'
+PW_FILE = 'secure.pw'                  # 用密码锁着的钥匙（主控也存着同样的一份）
+PW_FORMAT = 'wbp1'
+PW_MIN = 10
+SCRYPT = {'n': 2 ** 16, 'r': 8, 'p': 2}        # 一次约 64 MB、零点几秒：主控那份被拿走，也很难一个个试
+TRIES, LOCK_SECONDS = 5, 600           # 连着输错几次，锁多久
+_COMMON = ('password', 'qwerty', '1234', 'abcd', 'abc123', 'iloveyou', 'admin', 'wechat', 'weixin', '5201314', '888888', '666666')
 
 
 # ---------------------------------------------------------------- Windows 自带的加密
@@ -48,12 +59,33 @@ def _dpapi(data, seal):
         kernel.LocalFree(ctypes.cast(out.p, ctypes.c_void_p))
 
 
+def weak(pw):
+    """密码够不够强：不够 → 哪里不行；够 → ''。"""
+    pw = str(pw or '')
+    low = pw.lower()
+    if len(pw) < PW_MIN:
+        return '密码至少 %d 位' % PW_MIN
+    if pw.isdigit():
+        return '不能全是数字，加几个字母'
+    if len(set(low)) < 6:
+        return '重复的字太多了，换一个'
+    rest = low
+    for w in _COMMON:
+        rest = rest.replace(w, '')
+    if len(rest) < 6:
+        return '太容易猜到了，换一个'
+    return ''
+
+
 class Secure:
     def __init__(self, folder=HERE, seal=None):
         self.path = os.path.join(folder, FILE)
         self._seal = seal or (lambda b: _dpapi(b, True))
         self._unseal = (lambda b: _dpapi(b, False)) if seal is None else (lambda b: b)
         self.error = ''
+        self.need = False              # 主控那边已经有保险箱、这台却没有钥匙（换了电脑）：要用密码找回
+        self.spare = None              # 主控存着的那份（用密码锁着的）
+        self._bad = []                 # 最近输错的时间
 
     def _read(self):
         try:
@@ -79,8 +111,13 @@ class Secure:
             return ''
         return d['wxid'] if d else ''
 
-    def key_for(self, wxid):
-        """这台电脑登录的是 wxid：对得上给钥匙；还没有钥匙就生成一把、绑上它；对不上 → None。"""
+    def empty(self):
+        """这台还没有钥匙文件。"""
+        return not os.path.exists(self.path)
+
+    def key_for(self, wxid, make=False):
+        """这台电脑登录的是 wxid：对得上给钥匙；对不上 → None。还没有钥匙：make 才生成一把、绑上它。
+        （主控那边已经有保险箱时不能生成：新钥匙打不开原来的数据，要用密码找回。）"""
         wxid = str(wxid or '')
         if not wxid:
             return None
@@ -90,12 +127,78 @@ class Secure:
             self.error = str(e)
             return None
         if d is None:
+            if not make:
+                return None
             d = {'key': secrets.token_bytes(32), 'wxid': wxid, 'made': time.time()}
             self._write(d)
         if d['wxid'] != wxid:
             return None
         self.error = ''
         return d['key']
+
+    # ------------------------------------------------------------ 密码
+    def pw(self):
+        """用密码锁着的那份；还没设过密码 → None。"""
+        try:
+            with open(os.path.join(os.path.dirname(self.path), PW_FILE), encoding='utf-8') as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) and d.get('format') == PW_FORMAT else None
+        except (OSError, ValueError):
+            return None
+
+    def _keep_pw(self, d):
+        p = os.path.join(os.path.dirname(self.path), PW_FILE)
+        with open(p + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(d, f)
+        os.replace(p + '.tmp', p)
+
+    def set_password(self, password):
+        """设（或者重设）密码：把钥匙用它重新锁一份。这台要有钥匙。"""
+        why = weak(password)
+        if why:
+            raise RuntimeError(why)
+        k = self._read()
+        if k is None:
+            raise RuntimeError('这台还没有钥匙')
+        self._keep_pw(lock_key(password, k))
+        self._bad = []
+
+    def locked(self):
+        """连着输错太多次：还要等几秒；没锁 → 0。"""
+        now = time.monotonic()
+        self._bad = [t for t in self._bad if now - t < LOCK_SECONDS]
+        return int(LOCK_SECONDS - (now - self._bad[-1])) + 1 if len(self._bad) >= TRIES else 0
+
+    def _open_pw(self, password, d):
+        if self.locked():
+            raise RuntimeError('输错太多次了，过 %d 分钟再试' % (self.locked() // 60 + 1))
+        got = open_key(password, d)
+        if got is None:
+            self._bad.append(time.monotonic())
+            raise RuntimeError('输错太多次了，过 %d 分钟再试' % (LOCK_SECONDS // 60) if self.locked() else '密码不对')
+        self._bad = []
+        return got
+
+    def check_password(self, password):
+        """登录时核对。不对抛 RuntimeError。"""
+        d, k = self.pw(), self._read()
+        if d is None or k is None:
+            raise RuntimeError('还没设密码')
+        if not hmac.compare_digest(self._open_pw(password, d)['key'], k['key']):
+            raise RuntimeError('密码文件和钥匙对不上，点「忘了密码」重设一次')
+
+    def recover(self, password, wxid):
+        """换了电脑：用密码打开主控存着的那份，把钥匙找回来。"""
+        if not self.empty():
+            raise RuntimeError('这台已经有钥匙了')
+        if not self.spare:
+            raise RuntimeError('以前没设过密码，只能用备份文件恢复')
+        got = self._open_pw(password, self.spare)
+        if got['wxid'] != str(wxid or ''):
+            raise RuntimeError('现在登录的不是原来那个微信')
+        self._write(got)
+        self._keep_pw(self.spare)
+        self.need, self.spare = False, None
 
     # ------------------------------------------------------------ 备份
     def backup(self, password):
@@ -135,8 +238,38 @@ class Secure:
         return d['wxid']
 
 
+def _stretch(password, salt):
+    s = SCRYPT
+    return hashlib.scrypt(str(password).encode('utf-8'), salt=salt, n=s['n'], r=s['r'], p=s['p'], maxmem=256 * s['n'] * s['r'], dklen=32)
+
+
+def lock_key(password, k):
+    """钥匙用密码锁起来 → 能存文件、能放在主控的一份（没有密码打不开）。"""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
+    raw = json.dumps({'key': base64.b64encode(k['key']).decode(), 'wxid': k['wxid'], 'made': k.get('made')}).encode()
+    return {'format': PW_FORMAT, 'salt': salt.hex(), 'nonce': nonce.hex(), 'at': int(time.time()),
+            'data': base64.b64encode(AESGCM(_stretch(password, salt)).encrypt(nonce, raw, PW_FORMAT.encode())).decode()}
+
+
+def open_key(password, d):
+    """密码对 → {'key', 'wxid', 'made'}；不对、坏了 → None。"""
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        raw = AESGCM(_stretch(password, bytes.fromhex(d['salt']))).decrypt(bytes.fromhex(d['nonce']), base64.b64decode(d['data']), PW_FORMAT.encode())
+        got = json.loads(raw)
+        return {'key': base64.b64decode(got['key']), 'wxid': str(got['wxid']), 'made': got.get('made')}
+    except (InvalidTag, KeyError, ValueError, TypeError):
+        return None
+
+
+def mark(d):
+    """锁着的那份的指纹：和主控存着的比，不一样就再传一次。"""
+    return hashlib.sha256(('%s|%s' % (d.get('nonce'), d.get('data'))).encode()).hexdigest()[:32] if d else ''
+
+
 def _derive(password, salt, iters):
-    import hashlib
     return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, iters, 32)
 
 
@@ -162,6 +295,30 @@ def hand_over(ask, key):
         return None
     r = ask(dict({'op': 'vault'}, **box(r[0]['pub'], key)))
     return r[0] if r else None
+
+
+def ask_spare(ask):
+    """这台没有钥匙时先问主控：{'made': 那边有没有保险箱, 'spare': 用密码锁着的那份或 None}；问不到 → None。"""
+    r = ask({'op': 'vault', 'step': 'spare'})
+    return r[0] if r and r[0].get('ok') else None
+
+
+def keep_spare(ask, key, spare):
+    """把用密码锁着的那份交给主控存着（要带上钥匙证明是本人的，免得别人拿一份假的盖掉）。"""
+    r = ask({'op': 'vault', 'step': 'hello'})
+    if not r or not r[0].get('pub'):
+        return False
+    r = ask(dict({'op': 'vault', 'step': 'keep', 'spare': spare}, **box(r[0]['pub'], key)))
+    return bool(r and r[0].get('ok'))
+
+
+def quit_vault(ask, key):
+    """关掉保密：请主控去掉保险箱（带着钥匙证明是本人）。成了 → ''；没成 → 原因。"""
+    r = ask({'op': 'vault', 'step': 'hello'})
+    if not r or not r[0].get('pub'):
+        return '现在连不上主控，过一会儿再试'
+    r = ask(dict({'op': 'vault', 'step': 'quit'}, **box(r[0]['pub'], key)))
+    return '' if r and r[0].get('ok') else (r and r[0].get('why')) or '没等到主控的回答，再试一次'
 
 
 # ---------------------------------------------------------------- 在黑窗口里用

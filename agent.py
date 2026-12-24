@@ -232,6 +232,7 @@ class Agent:
         self.tunnel = None                         # 内置直连（tunnel.py）：主控打开了才用
         self.web = None                            # 这台电脑上的网页（web.py），回答经这里交给它
         self.secure = None                         # Client S（secure.py 的 Secure）：开着才有
+        self.vault_kick, self.vault_at = threading.Event(), None      # 马上去交一次钥匙；上次刚解开是什么时候
         self.vault_state = ''                      # 主控上的保险箱：opened / open / made / none / 钥匙不对……
         self.up_at = 0                             # 什么时候连上主控的
         self.hub = ''
@@ -293,26 +294,65 @@ class Agent:
             return got
 
     def my_key(self):
-        """Client S：这台登录的微信对得上才给钥匙（第一次就绑上它）。"""
+        """Client S：这台登录的微信对得上才给钥匙。"""
         if self.secure is None or self.wx is None:
             return None
+        return self.secure.key_for(self.my_wxid())
+
+    def my_wxid(self):
         a = getattr(self.wx, 'account', None)
-        return self.secure.key_for(getattr(a, 'wxid', '') if a is not None else '')
+        return str(getattr(a, 'wxid', '') or '') if a is not None else ''
+
+    def leave_secure(self):
+        """Client S 变回普通被控端（密码在网页那边核对过了）。成了就重启；没成抛 RuntimeError。"""
+        import secure
+        key = self.my_key()
+        if key is None:
+            raise RuntimeError('这台没有钥匙，或者登录的不是绑定的微信')
+        why = secure.quit_vault(lambda h: self.web.ask(h, timeout=60), key)
+        if why:
+            raise RuntimeError(why)
+        secure._config({'secure': False})          # 主控那边去掉了才改这边的；钥匙文件留着，以后再开还用它
+        log.info('保密关掉了，变回普通被控端')
+        self.restart()
+
+    def first_key(self, ask):
+        """这台还没有钥匙：主控那边没有保险箱才生成新的；已经有了 = 换了电脑，等他在网页上输密码找回。"""
+        import secure
+        s = self.secure
+        if not s.empty() or not self.my_wxid():
+            return None
+        r = secure.ask_spare(ask)
+        if r is None:                              # 问不到：先不生成，免得弄出一把打不开原来数据的
+            return None
+        if r.get('made'):
+            s.spare, s.need = r.get('spare') or None, True
+            return None
+        return s.key_for(self.my_wxid(), make=True)
 
     def vault_loop(self, every=60):
         """Client S：连着主控时每分钟交一次钥匙；不交了，主控几分钟后就锁回去。"""
         import secure
         while True:
             try:
+                ask = lambda h: self.web.ask(h, timeout=30)      # noqa: E731
                 key = self.my_key()
+                if key is None and self.wx is not None and self.wire is not None:
+                    key = self.first_key(ask)
                 if key is None:
-                    self.vault_state = 'wechat' if self.wx is not None else ''
+                    self.vault_state = 'password' if self.secure.need else 'wechat' if self.wx is not None else ''
                 elif self.wire is not None:
-                    r = secure.hand_over(lambda h: self.web.ask(h, timeout=30), key)
+                    r = secure.hand_over(ask, key)
                     self.vault_state = (r.get('state') if r.get('ok') else r.get('why') or 'bad') if r else ''
+                    if self.vault_state in ('opened', 'made'):
+                        self.vault_at = time.monotonic()
+                    pw = self.secure.pw()
+                    if pw and self.vault_state in ('open', 'opened', 'made') and r.get('spare') != secure.mark(pw):      # 设了、改了密码：主控那份跟着换
+                        secure.keep_spare(ask, key, pw)
             except Exception as e:
                 log.warning('交钥匙出错：%s', e)
-            time.sleep(every if self.vault_state in ('open', 'opened', 'made', 'none') else 10)
+            self.vault_kick.wait(every if self.vault_state in ('open', 'opened', 'made', 'none') else 10)      # 刚输完密码的不用等一分钟
+            self.vault_kick.clear()
 
     def status(self):
         a = getattr(self.wx, 'account', None)

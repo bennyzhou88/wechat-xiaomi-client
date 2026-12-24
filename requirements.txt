@@ -1,5 +1,5 @@
 # 操作微信（guia：坐标 + OCR 发送）
-wechatauto-replica[guia]==1.3.0.12
+wechatauto-replica[guia]==1.3.0.13
 # 和主控的连接
 websockets>=15,<18
 psutil

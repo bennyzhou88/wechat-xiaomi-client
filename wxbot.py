@@ -2633,8 +2633,7 @@ class WeChat(_BaseWeChat):
         适合自己写「有新朋友圈就处理」的轮询：无新动态时 feeds 为空、
         new_latest_tid 为 None（水位不用推进）。
 
-        注意水位要用返回的 new_latest_tid（int），别用 feed['tid']：自己发的
-        动态 tid 是 wxid 字符串，拿它当水位会直接抛 TypeError。
+        水位要用返回的 new_latest_tid（int），别用 feed['tid']：1.3.0.13 以前那里是发布者的 wxid。
         """
         try:
             return self._moment_db().get_moments_since(since_tid, limit=limit)

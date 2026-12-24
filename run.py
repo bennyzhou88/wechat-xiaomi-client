@@ -5,6 +5,7 @@ import ctypes
 import filecmp
 import json
 import os
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')        # numpy 的数学库按核心数各留一大块内存（12 核要多申请 350 MB），我们用不到多线程：只留一块
 import shutil
 import subprocess
 import sys

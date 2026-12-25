@@ -365,7 +365,7 @@ class Agent:
                 'last_out': self.last_out, 'can': {'微信': sorted(wxport.LIVE), '只读': list(wxport.READ),
                                                   'CodeBuddy': list(cbhost.ACTIONS) if self.experts else [],
                                                   '账号': self.accounts is not None},
-                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True, 'web_wx': True, 'own_key': self.accounts is not None,
+                'codebuddy': bool(self.experts and self.experts.exe()), 'secure': self.secure is not None, 'have': True, 'web_wx': True, 'desktop': True, 'own_key': self.accounts is not None,
                 'voice': voice_state(), 'tunnel': self.tunnel.view() if self.tunnel else None,
                 'update': self.updater.view() if self.updater else None}
 
@@ -442,6 +442,9 @@ class Agent:
                 return self.set_tunnel(*args)
             if meth == 'key' and self.accounts:
                 return self.set_key(*args)
+            if meth == 'desktop':                      # 桌面放一个「打开网页」的快捷方式
+                import desktop
+                return desktop.put(self.name, self.secure is not None)
             if meth in ('files', 'file', 'screen') and not self.allow_look:
                 raise ValueError('那台的 config.json 里写了不许看文件和屏幕（allow_look）')
             if meth == 'file':

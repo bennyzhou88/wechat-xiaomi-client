@@ -1835,7 +1835,8 @@ class WxMessage:
             if row.get("type") == "表情":
                 row["type"] = "动画表情"
             msg = _db_row_to_message(row, self._chat, self._self_wxid)
-            return msg.capture(save_dir)
+            with _polite("截表情"):
+                return msg.capture(save_dir)
         except Exception as e:
             log.warning("表情截图失败: %s", e)
             return None
@@ -1853,7 +1854,8 @@ class WxMessage:
             if chat is None:
                 log.warning("拍一拍失败: 无会话对象")
                 return False
-            resp = chat.Poke(who or getattr(chat, "who", None))
+            with _polite("拍一拍"):
+                resp = chat.Poke(who or getattr(chat, "who", None))
             return bool(resp and resp.get("status") in ("成功",))
         except Exception as e:
             log.warning("拍一拍失败: %s", e)
@@ -1874,7 +1876,8 @@ class WxMessage:
             if chat is None:
                 log.warning("撤回失败: 无会话对象")
                 return False
-            resp = chat.RecallLastMessage(getattr(chat, "who", None))
+            with _polite("撤回"):
+                resp = chat.RecallLastMessage(getattr(chat, "who", None))
             return bool(resp and resp.get("status") in ("成功",))
         except Exception as e:
             log.warning("撤回失败: %s", e)
@@ -2024,7 +2027,7 @@ class WeChat(_BaseWeChat):
         if why:
             log.info("没发给 %s（%s）：%s", who, why, str(msg)[:60])
             return False
-        with ui_operation("个微发消息"), self._aim(who):
+        with _polite("发消息"), ui_operation("个微发消息"), self._aim(who):
             since = time.time()
             if at:
                 member = at[0] if isinstance(at, (list, tuple)) else at
@@ -2145,7 +2148,7 @@ class WeChat(_BaseWeChat):
         if why:
             log.info("没发文件给 %s（%s）：%s", who, why, filepath)
             return False
-        with ui_operation("个微发文件"), self._aim(who):
+        with _polite("发文件"), ui_operation("个微发文件"), self._aim(who):
             if isinstance(filepath, str) and filepath.lower().endswith(_IMG_EXTS):
                 try:
                     return bool(self._gui.send_image(filepath, who))
@@ -2541,7 +2544,7 @@ class WeChat(_BaseWeChat):
             return None
         try:
             from drivers.base import ui_operation
-            with ui_operation("点开原图"):
+            with _polite("点开原图"), ui_operation("点开原图"):
                 p = self._media.download_image_original(
                     uname, lid, save_dir, chat_name=chat_name or who, shard=shard,
                     timeout=timeout)
@@ -2566,7 +2569,7 @@ class WeChat(_BaseWeChat):
             from drivers.base import ui_operation
             from wechatauto.uia_driver import WeChatUIA
             name = self._display_name(who)
-            with ui_operation("点开聊天记录里的图片"), uiautomation.UIAutomationInitializerInThread():
+            with _polite("点开聊天记录里的图片"), ui_operation("点开聊天记录里的图片"), uiautomation.UIAutomationInitializerInThread():
                 if not self.ChatWith(name):
                     log.warning("点开聊天记录：打不开和「%s」的聊天", name)
                     return None
@@ -2750,6 +2753,65 @@ class _Hands:
 
 
 _HANDS = _Hands()
+
+HANDS_IDLE = 3.0          # 人停手这么多秒才动鼠标键盘（0 = 不等）
+HANDS_MAX = 60.0          # 最多等这么久，到了照做（客户还等着）
+
+
+def _hands_cfg():
+    """(停手几秒, 最多等几秒)。环境变量 WB_HANDS_IDLE / WB_HANDS_MAX（被控端从 config.json 来），再是 config.py 的
+    WECHAT_HANDS_IDLE_SECONDS / WECHAT_HANDS_MAX_SECONDS，都没写用上面两个数。"""
+    out = []
+    for env, key, default in (("WB_HANDS_IDLE", "WECHAT_HANDS_IDLE_SECONDS", HANDS_IDLE),
+                              ("WB_HANDS_MAX", "WECHAT_HANDS_MAX_SECONDS", HANDS_MAX)):
+        v = os.environ.get(env)
+        if v in (None, ""):
+            try:
+                import config as _cfg
+                v = getattr(_cfg, key, None)
+            except Exception:
+                v = None
+        try:
+            out.append(max(0.0, float(v)) if v not in (None, "") else default)
+        except (TypeError, ValueError):
+            out.append(default)
+    return out[0], out[1]
+
+
+def _wait_hands(what="", hands=None, cfg=None, sleep=time.sleep, clock=time.monotonic):
+    """人正在打字、动鼠标：等到停手 need 秒再动；最多等 most 秒。返回等了几秒。"""
+    hands = hands or _HANDS
+    try:
+        need, most = (cfg or _hands_cfg)()
+    except Exception:
+        need, most = HANDS_IDLE, HANDS_MAX
+    if need <= 0 or most <= 0:
+        return 0.0
+    t0 = clock()
+    while True:
+        try:
+            idle = hands.look()
+        except Exception:
+            return clock() - t0                      # 看不出来就不等
+        waited = clock() - t0
+        if idle >= need:
+            if waited >= 1:
+                log.info("[让路] %s：等人停手等了 %.0f 秒", what, waited)
+            return waited
+        if waited >= most:
+            log.info("[让路] %s：等了 %.0f 秒人还在用电脑，不再等", what, waited)
+            return waited
+        sleep(min(0.5, max(0.1, need - idle)))
+
+
+@contextlib.contextmanager
+def _polite(what=""):
+    """会动鼠标键盘的操作包在里面：先等人停手（在拿界面锁之前等，别占着锁），做完记下是我们自己点的。"""
+    _wait_hands(what)
+    try:
+        yield
+    finally:
+        _HANDS.done()
 
 
 def _put_back(windows, u=None):

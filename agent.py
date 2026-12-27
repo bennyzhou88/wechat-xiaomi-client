@@ -881,7 +881,7 @@ def setup_logging():
 
 
 def load_config():
-    """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢、
+    """config.json：code 连接码、name 这台电脑叫什么、account 管哪个微信（开着好几个时才要写）、rhythm 操作快慢、hands_idle 人停手几秒才动鼠标键盘（默认 3，写 0 = 不等）、hands_max 最多等几秒（默认 60）、
     allow_tools 专家还能用哪些工具、allow_update 写 false 就不许主控更新这里的程序、allow_look 写 false 就不许主控看文件和屏幕、
     web_port 这台电脑上的网页用哪个端口（默认 5800，写 0 = 不开）、codebuddy 命令的位置、workbuddy_home（后几个一般不用写）。"""
     with open(os.path.join(HERE, 'config.json'), encoding='utf-8-sig') as f:
@@ -899,6 +899,9 @@ def main():
             spare = L.read_code(cfg['code_shared'])[1]
     if cfg.get('rhythm'):
         os.environ.setdefault('WECHATAUTO_RHYTHM', str(cfg['rhythm']))
+    for k, env in (('hands_idle', 'WB_HANDS_IDLE'), ('hands_max', 'WB_HANDS_MAX')):       # 人在用电脑时等多久（wxbot._wait_hands）
+        if cfg.get(k) is not None:
+            os.environ.setdefault(env, str(cfg[k]))
 
     if os.name == 'nt':                            # 电脑睡着了就收不到消息（屏幕可以关）
         import ctypes

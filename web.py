@@ -122,7 +122,7 @@ def wechat_page(got, note='', who='', secure=False):
     for a in (got or {}).get('accounts') or []:
         name = html.escape(str(a.get('nickname') or a.get('label') or a.get('account') or ''))
         acc = html.escape(str(a.get('account') or ''), quote=True)
-        on = a.get('selected')
+        on = a.get('selected') or a.get('using')
         rows += ('<form method="post" action="/__wechat" style="display:flex;align-items:center;justify-content:space-between;'
                  'border:1px solid #eee;border-radius:8px;padding:10px 12px;margin-bottom:8px"><span>%s%s</span>'
                  '<input type="hidden" name="account" value="%s">%s</form>'

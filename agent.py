@@ -151,6 +151,7 @@ class Accounts:
 
     def __init__(self, path):
         self.path = path
+        self.using = lambda: ''                    # 这个被控端自己正接着的是哪个（Agent 给）
 
     def current(self):
         with open(self.path, encoding='utf-8-sig') as f:
@@ -158,11 +159,12 @@ class Accounts:
 
     def list(self):
         import wechat_accounts as WA
-        cur = self.current()
+        cur, mine = self.current(), self.using()
         out = []
         for a in WA.describe_all():
             on = bool(cur) and WA.is_target(a, cur)
-            out.append(dict(a, selected=on, taken=not on and WA.held(a['account'])))      # taken：这台电脑上另一个被控端在用
+            me = bool(mine) and a['account'] == mine      # 没指定、自己认到的那个：占着它的就是自己
+            out.append(dict(a, selected=on, using=me, taken=not on and not me and WA.held(a['account'])))      # taken：这台电脑上另一个被控端在用
         return {'current': cur, 'accounts': out}
 
     def choose(self, value):
@@ -212,6 +214,8 @@ class Agent:
         """open_wechat()：接上本机的微信，返回 wxbot.WeChat；还不行就抛错（文字给人看）。
         experts：cbhost.Host，用这台电脑上的 CodeBuddy 干活。"""
         self.name, self.folder, self.experts, self.accounts, self.updater = name, folder, experts, accounts, updater
+        if accounts is not None:
+            accounts.using = lambda: getattr(getattr(self.wx, 'account', None), 'account', '') or ''
         self._jobs = set()                         # 正在做的活（不算问状态这些）
         self.doing = {}                            # 编号 → (动作, 什么时候开始的)：体检时看卡在哪
         self.notable = collections.deque(maxlen=60)    # 最近慢的、没做成的

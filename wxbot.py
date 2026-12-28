@@ -174,7 +174,13 @@ def _install_single_paste():
             log.debug("UIA 粘贴投递失败：%s", exc)
             return False
         _rhythm.gate("send-file")
-        edit.SendKeys("{Enter}", waitTime=0.1)
+        try:
+            edit.SendKeys("{Enter}", waitTime=0.1)       # 按下去之前 _Guard 会再看一眼开着的是谁
+        except _Stop as e:
+            if e.chat:                                    # 开着的是别人：图还在他的框里，清掉
+                with _GUARD.pause():
+                    edit.SendKeys("{Ctrl}a{Delete}", waitTime=0.1)
+            raise
         _rhythm.nap(1.5)
         return True
 
@@ -189,6 +195,12 @@ def same_chat(a, b):
     """两个聊天名是不是同一个：只比字和数字（表情、空格、标点界面上常显示不全），不认「包含」。"""
     x, y = (re.sub(r"\W", "", str(s or "")).lower() for s in (a, b))
     return x == y if x or y else str(a or "").strip() == str(b or "").strip()
+
+
+def _other_chat(gui):
+    """界面上开着的不是要发的人：返回现在开着谁；对得上、读不到都返回空。"""
+    want, now = getattr(gui, "_want", None), _open_now(gui)
+    return now if want and now and not same_chat(want, now) else ""
 
 
 def _open_now(gui):
@@ -269,6 +281,54 @@ def _clear_box(gui):
 
 
 _install_right_chat()
+
+
+def _install_tidy_send():
+    """界面控件那条路（平常都走它）：贴好字、按回车前停下来的话，把我们贴的字从框里收走。
+    2026-12-28 实机：人在贴字和回车之间点开了别的聊天，本来发给同事的话进了客户的框；以前这条路回车前不核对。"""
+    try:
+        from wechatauto import uia_driver as _u
+        cls = _u.WeChatUIA
+    except Exception:
+        return
+    if getattr(cls.send_text, "_wb_tidy", False):
+        return
+    old, front = cls.send_text, cls._force_foreground
+
+    def send_text(self, text):
+        try:
+            return old(self, text)
+        except _Stop as e:
+            self._send_attempted = False
+            _take_back(self, text, e.chat)
+            raise
+
+    def force(hwnd):
+        _GUARD.before()                       # 人在用电脑：别把微信抢到最前面
+        return front(hwnd)
+
+    send_text._wb_tidy = True
+    cls.send_text, cls._force_foreground = send_text, staticmethod(force)
+
+
+def _take_back(uia, text, chat=""):
+    """现在开着的聊天，框里要是我们刚贴的那段字就清掉（人自己打的不动）。不用按键，不抢鼠标。"""
+    norm = getattr(uia, "_compare_norm", None) or (lambda a: re.sub(r"\s", "", a))
+    same = lambda a: norm(str(a or ""))       # noqa: E731
+    try:
+        box = uia._chat_input()
+        got = same(uia._read_edit_value(box)) if box is not None else ""
+        if not got or got != same(text):
+            return
+        uia._set_text(box, "")
+        if same(uia._read_edit_value(box)) == got:
+            if chat:                           # 写不进去，又是别人的框：只好按键清
+                with _GUARD.pause():
+                    box.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
+            else:
+                log.warning("停下来了，但贴进去的字没收走，下次发之前会先清空")
+    except Exception as e:
+        log.warning("收回贴进去的字失败：%s", e)
 
 
 _ROW = "session_item_"           # 会话列表每一行的 AutomationId = 这个 + 聊天名
@@ -1835,8 +1895,7 @@ class WxMessage:
             if row.get("type") == "表情":
                 row["type"] = "动画表情"
             msg = _db_row_to_message(row, self._chat, self._self_wxid)
-            with _polite("截表情"):
-                return msg.capture(save_dir)
+            return _give_way("截表情", lambda: msg.capture(save_dir), optional=True, fail=None)
         except Exception as e:
             log.warning("表情截图失败: %s", e)
             return None
@@ -1854,8 +1913,7 @@ class WxMessage:
             if chat is None:
                 log.warning("拍一拍失败: 无会话对象")
                 return False
-            with _polite("拍一拍"):
-                resp = chat.Poke(who or getattr(chat, "who", None))
+            resp = _give_way("拍一拍", lambda: chat.Poke(who or getattr(chat, "who", None)), optional=True, fail=None)
             return bool(resp and resp.get("status") in ("成功",))
         except Exception as e:
             log.warning("拍一拍失败: %s", e)
@@ -2027,7 +2085,16 @@ class WeChat(_BaseWeChat):
         if why:
             log.info("没发给 %s（%s）：%s", who, why, str(msg)[:60])
             return False
-        with _polite("发消息"), ui_operation("个微发消息"), self._aim(who):
+        since = time.time()
+
+        def landed():
+            if self._landed(who, msg, since):
+                return True
+            raise wxport.Uncertain("按了发送，但没看到消息出去，请到微信里看一眼")
+        return _give_way("发消息", lambda: self._send_once(msg, who, at, kwargs), after_enter=landed)
+
+    def _send_once(self, msg, who, at, kwargs):
+        with self._aim(who):
             since = time.time()
             if at:
                 member = at[0] if isinstance(at, (list, tuple)) else at
@@ -2048,12 +2115,15 @@ class WeChat(_BaseWeChat):
         """每次发送前后：忘掉 wechatauto 记的「上次打开的是谁」，逼它看界面；发送时记着要发给谁。"""
         gui = self._gui
         gui._want, gui._current_chat, gui._last_input_box = who, None, None
-        _HANDS.look()
+        _GUARD.wrong = lambda: _other_chat(gui)
         try:
             yield
+        except _Stop:
+            gui._pending_text, gui._last_visible_ok = None, False        # 再来一次时重新认一遍界面
+            raise
         finally:
+            _GUARD.wrong = None
             gui._want = gui._current_chat = gui._last_input_box = None
-            _HANDS.done()
 
     def IdleSeconds(self):
         """人有多少秒没动过这台电脑的鼠标键盘（程序自己发消息时的点击不算）。"""
@@ -2148,7 +2218,12 @@ class WeChat(_BaseWeChat):
         if why:
             log.info("没发文件给 %s（%s）：%s", who, why, filepath)
             return False
-        with _polite("发文件"), ui_operation("个微发文件"), self._aim(who):
+        def unsure():
+            raise wxport.Uncertain("按了发送后停下来了，不确定文件发出去没有，请到微信里看一眼")
+        return _give_way("发文件", lambda: self._send_file_once(filepath, who, kwargs), after_enter=unsure)
+
+    def _send_file_once(self, filepath, who, kwargs):
+        with self._aim(who):
             if isinstance(filepath, str) and filepath.lower().endswith(_IMG_EXTS):
                 try:
                     return bool(self._gui.send_image(filepath, who))
@@ -2543,11 +2618,9 @@ class WeChat(_BaseWeChat):
         if wxport.blocked("ui", "FetchImageOriginal", chat_name or who):
             return None
         try:
-            from drivers.base import ui_operation
-            with _polite("点开原图"), ui_operation("点开原图"):
-                p = self._media.download_image_original(
-                    uname, lid, save_dir, chat_name=chat_name or who, shard=shard,
-                    timeout=timeout)
+            p = _give_way("点开原图", lambda: self._media.download_image_original(
+                uname, lid, save_dir, chat_name=chat_name or who, shard=shard, timeout=timeout),
+                optional=True, fail=None)
         except Exception as e:
             log.warning("点开原图失败 (%s #%s): %s", chat_name or who, lid, e)
             p = None
@@ -2566,10 +2639,14 @@ class WeChat(_BaseWeChat):
         try:
             import uiautomation
             import record_opener
-            from drivers.base import ui_operation
             from wechatauto.uia_driver import WeChatUIA
             name = self._display_name(who)
-            with _polite("点开聊天记录里的图片"), ui_operation("点开聊天记录里的图片"), uiautomation.UIAutomationInitializerInThread():
+        except Exception as e:
+            log.warning("点开聊天记录里的图片失败（%s）：%s", who, e)
+            return None
+
+        def go():
+            with uiautomation.UIAutomationInitializerInThread():
                 if not self.ChatWith(name):
                     log.warning("点开聊天记录：打不开和「%s」的聊天", name)
                     return None
@@ -2579,6 +2656,8 @@ class WeChat(_BaseWeChat):
                 n = sum(1 for it in msg._merge_items if it["type"] == "2")
                 return record_opener.open_and_load(s, name, title, min(n, limit), lambda: msg.merge_missing(limit),
                                                    is_self=getattr(msg, "attr", "") == "self")
+        try:
+            return _give_way("点开聊天记录里的图片", go, optional=True, fail=None)
         except Exception as e:
             log.warning("点开聊天记录里的图片失败（%s）：%s", who, e)
             return None
@@ -2806,12 +2885,218 @@ def _wait_hands(what="", hands=None, cfg=None, sleep=time.sleep, clock=time.mono
 
 @contextlib.contextmanager
 def _polite(what=""):
-    """会动鼠标键盘的操作包在里面：先等人停手（在拿界面锁之前等，别占着锁），做完记下是我们自己点的。"""
+    """只在开始前等人停手、做的时候不停下来的（撤回：做一半停下再来一次会多撤一条）。别的都用 _give_way。"""
     _wait_hands(what)
     try:
         yield
     finally:
-        _HANDS.done()
+        if not _GUARD.ready:
+            _HANDS.done()
+
+
+class _Stop(BaseException):
+    """做到一半要停下来：人动了鼠标键盘，或者（chat）开着的是别人的聊天。不是 Exception：
+    wechatauto 里到处是 except Exception，不能让它们吞掉。只在 _give_way 里面出现。"""
+
+    def __init__(self, why, chat=""):
+        super().__init__(why)
+        self.chat = chat
+
+
+class _Guard:
+    """程序发出每一下鼠标、键盘之前都过这里（install 换掉 user32 的四个函数，wechatauto、uiautomation 都走它们）：
+    * 离我们自己上一下之后，系统记的「最后一次输入」又新了、或者鼠标不在我们放的地方 = 人动了 → 抛 _Stop，这一下不发；
+    * 要按回车时再看一眼开着的是不是要发的人（wrong，由 WeChat._aim 给）。
+    自己按着的键没松开时不停（不然 Ctrl 会一直按着）。每一下发完记时间，_HANDS 才分得清哪些是我们点的。"""
+    SLACK = 250                # 毫秒：我们自己的输入系统可能晚一点才记上
+    MOVED = 4                  # 像素
+
+    def __init__(self, tick=None, last=None, pos=None, hands=None):
+        self.tick, self.last, self.pos = tick or _tick, last or _last_input_tick, pos or _cursor
+        self.hands = hands
+        self.ready, self.owner, self.watch = False, None, False
+        self.wrong, self.entered, self.held = None, False, set()
+        self.stamp, self.at = 0, None
+
+    @contextlib.contextmanager
+    def on(self, watch=True, need=0.0):
+        self.owner, self.watch, self.entered = threading.get_ident(), watch, False
+        self.held.clear()
+        self.stamp, self.at = self.tick(), self.pos()
+        try:
+            if watch and need and (self.hands or _HANDS).look() < need:
+                raise _Stop("等界面锁的时候人又开始用电脑了")
+            yield
+        finally:
+            self.owner, self.watch = None, False
+
+    @contextlib.contextmanager
+    def pause(self):
+        """里面几下照发，不停（清掉贴错地方的字）。"""
+        was, self.watch = self.watch, False
+        old, self.wrong = self.wrong, None
+        try:
+            yield
+        finally:
+            self.watch, self.wrong = was, old
+
+    def touched(self):
+        late = ((self.last() - self.stamp + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+        if late > self.SLACK:
+            return "按了键或点了鼠标（%d 毫秒后）" % late
+        now = self.pos()
+        if self.at and now and max(abs(now[0] - self.at[0]), abs(now[1] - self.at[1])) > self.MOVED:
+            return "移了鼠标"
+        return ""
+
+    def _look(self):
+        why = self.watch and self.touched()
+        if why:
+            h = self.hands or _HANDS
+            h.person = h.clock()
+            raise _Stop("人" + why)
+
+    def before(self, enter=False):
+        if threading.get_ident() != self.owner or self.held:
+            return
+        self._look()
+        if enter:
+            chat = self.wrong() if self.wrong else ""
+            if chat:
+                raise _Stop("开着的是「%s」" % chat, chat=chat)
+            self._look()                       # 看开着谁要一点时间，再确认一次人没动
+            self.entered = True
+
+    def after(self, down=(), up=()):
+        self.held.update(down)
+        self.held.difference_update(up)
+        self.stamp, self.at = self.tick(), self.pos()
+        (self.hands or _HANDS).done()
+
+    def install(self, u):
+        """u = ctypes.windll.user32（整个程序共用一个对象，换上去别的库也跟着用）。"""
+        if self.ready:
+            return
+        cursor, mouse, key, send = u.SetCursorPos, u.mouse_event, u.keybd_event, u.SendInput
+
+        def put(fn, args, events):
+            """events：[(哪个键, 按下 True / 松开 False / 别的 None, 是不是回车)]。"""
+            if not events or any(d is not False for _, d, _ in events):
+                self.before(any(e and d for _, d, e in events))
+            try:
+                return fn(*args)
+            finally:
+                self.after([k for k, d, _ in events if d], [k for k, d, _ in events if d is False])
+
+        def buttons(flags):
+            return [(n, bool(flags & dn), False) for n, dn, up in (("左", 2, 4), ("右", 8, 16), ("中", 32, 64)) if flags & (dn | up)]
+
+        u.SetCursorPos = lambda *a: put(cursor, a, [])
+        num = lambda x: int(getattr(x, "value", x))        # noqa: E731
+        u.mouse_event = lambda *a: put(mouse, a, buttons(num(a[0])))
+        u.keybd_event = lambda *a: put(key, a, [(num(a[0]), not num(a[2]) & 2, num(a[0]) == 13)])
+
+        u.SendInput = lambda *a: put(send, a, _events(*a, buttons=buttons))
+        with contextlib.suppress(Exception):
+            import win32api
+            back = win32api.SetCursorPos
+
+            def put_back(p):                   # 做完把鼠标放回原处：人已经在动了就别放
+                if threading.get_ident() == self.owner and self.watch and self.touched():
+                    return None
+                r = back(p)
+                self.after()
+                return r
+            win32api.SetCursorPos = put_back
+        self.ready = True
+
+
+def _events(n, ptr, size, buttons):
+    """SendInput 的参数里是哪些键、鼠标键。看不懂的当成别的输入。"""
+    out = []
+    try:
+        obj = getattr(ptr, "_obj", ptr)
+        size = int(getattr(size, "value", size))
+        raw = bytes(obj)
+        for i in range(int(n)):
+            one = raw[i * size:(i + 1) * size]
+            kind = int.from_bytes(one[:4], "little")
+            if kind == 0:
+                out += buttons(int.from_bytes(one[20:24], "little"))
+            elif kind == 1:
+                vk, scan, flags = (int.from_bytes(one[a:b], "little") for a, b in ((8, 10), (10, 12), (12, 16)))
+                out.append(((vk, scan), not flags & 2, vk == 13))
+    except Exception:
+        return []
+    return out
+
+
+def _tick():
+    return ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+
+
+def _last_input_tick():
+    """系统记的最后一次输入是什么时候（和 _tick 同一个钟）；读不到就当没人动。"""
+    class Info(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    i = Info(ctypes.sizeof(Info), 0)
+    return i.dwTime if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(i)) else 0
+
+
+def _cursor():
+    from ctypes import wintypes
+    p = wintypes.POINT()
+    return (p.x, p.y) if ctypes.windll.user32.GetCursorPos(ctypes.byref(p)) else None
+
+
+_GUARD = _Guard()
+try:
+    _GUARD.install(ctypes.windll.user32)
+except Exception as _e:
+    log.warning("让路没装上，只在开始前等人停手：%s", _e)
+
+GIVE_WAY_TIMES = 5             # 一件事最多停下来重来这么多次
+
+
+def _give_way(what, do, optional=False, fail=False, after_enter=None, cfg=None, wait=None, hands=None, guard=None):
+    """会动鼠标键盘的事都包在这里：等人停手 → 拿界面锁 → 做；做到一半人动了就停下，等停手了从头再来。
+    等的时间加起来到上限（_hands_cfg，60 秒）：要紧的（发消息、发文件）照做，只核对开着的是不是要发的人；
+    optional（点开原图、拍一拍、截表情）= 停下来就算了，返回 fail，不再来。
+    已经按过发送才停下来的不重做，交给 after_enter 去核对。"""
+    hands, guard = hands or _HANDS, guard or _GUARD
+    try:
+        need, left = (cfg or _hands_cfg)()
+    except Exception:
+        need, left = HANDS_IDLE, HANDS_MAX
+    care = need > 0 and left > 0
+    n = 0
+    while True:
+        force = not care
+        if care:
+            left -= (wait or _wait_hands)(what, hands=hands, cfg=lambda: (need * (n + 1), max(0.0, left)))
+            busy = False
+            with contextlib.suppress(Exception):
+                busy = hands.look() < need
+            if busy and optional:
+                log.info("[让路] %s：人一直在用电脑，这次不做了", what)
+                return fail
+            force = busy or left <= 0 or n >= GIVE_WAY_TIMES
+        try:
+            with ui_operation(what), guard.on(watch=not force, need=need):
+                return do()
+        except _Stop as e:
+            if guard.entered:
+                if after_enter:
+                    return after_enter()
+                return fail
+            if force or optional:
+                log.warning("[让路] %s：%s，停下来了，这次没做成", what, e)
+                return fail
+            n += 1
+            log.info("[让路] %s：%s，先停下来（第 %d 次），等停手了再从头来", what, e, n)
+
+
+_install_tidy_send()
 
 
 def _put_back(windows, u=None):

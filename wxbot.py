@@ -2618,14 +2618,81 @@ class WeChat(_BaseWeChat):
         if wxport.blocked("ui", "FetchImageOriginal", chat_name or who):
             return None
         try:
-            p = _give_way("点开原图", lambda: self._media.download_image_original(
-                uname, lid, save_dir, chat_name=chat_name or who, shard=shard, timeout=timeout),
-                optional=True, fail=None)
+            p = _give_way("点开原图", lambda: self._open_original(
+                uname, lid, save_dir, chat_name or who, shard, timeout), optional=True, fail=None)
         except Exception as e:
             log.warning("点开原图失败 (%s #%s): %s", chat_name or who, lid, e)
             p = None
         # 点开后原图可能晚几秒才落到本机：没等到就再读一次本地
         return p or self._local_full_image(uname, item, save_dir)
+
+    def _open_original(self, uname, lid, save_dir, chat_name, shard, timeout):
+        """点开这张图，大图一下载完就收工（点开后一般一两秒）。wechatauto 自己的做法有两个毛病：
+        以前留在屏幕上的看图窗会挡住要点的地方、还让它认不出新点开的（12-28 供应商的价格表只拿到小图）；
+        它只等「原件」那一档，点开后先下来的大图（.dat）不算，每次都等满 30 秒。
+        所以先关掉留着的看图窗，每次它去看有没有窗口时顺便看大图到了没有，到了就停，最后把看图窗关上。"""
+        md = self._media
+
+        def go():
+            return md.download_image_original(uname, lid, save_dir, chat_name=chat_name, shard=shard, timeout=timeout)
+        windows, wait = getattr(md, "_preview_windows", None), getattr(md, "_wait_tier", None)
+        row = md.db.get_message_row(uname, lid, local_type=3, shard=shard) if windows and wait else None
+        md5 = md._img_md5(row) if row else None
+        if not md5:
+            return go()
+        last = {}
+
+        def loaded():
+            files = md._image_files(uname, md5)
+            for t in ("original", "mid"):
+                size = (files.get(t) or (0, 0))[1]
+                if size >= 1024 and last.get(t) == size:       # 两次一样大 = 下完了
+                    return True
+                last[t] = size
+            return False
+
+        def look(*a, **k):
+            if loaded():
+                raise _Loaded()
+            return windows(*a, **k)
+
+        self._close_previews(windows)
+        md._preview_windows = look
+        md._wait_tier = lambda *a, **k: wait(*a, **dict(k, tiers=("original", "mid")))
+        t0 = time.monotonic()
+        try:
+            p = go()
+        except _Loaded:
+            p = None                       # 大图已经在本机了，调用的人接着读本机的
+            log.info("点开图片，大图已经下好（%.1f 秒）", time.monotonic() - t0)
+        finally:
+            del md._preview_windows, md._wait_tier
+        self._close_previews(windows)      # 人动了鼠标（_Stop）时走不到这里，不去关他的窗口
+        return p
+
+    def _close_previews(self, windows, wait=2.0):
+        """关掉这个微信开着的看图窗。返回关了几个。"""
+        try:
+            u, pid = ctypes.windll.user32, int(getattr(self._gui, "pid", 0) or 0)
+
+            def mine():
+                out = []
+                for h, _w in windows(recheck=False):
+                    p = ctypes.c_ulong()
+                    u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(p))
+                    if pid and p.value == pid and h != getattr(self._gui, "main_hwnd", None):
+                        out.append(h)
+                return out
+            found = mine()
+            for h in found:
+                u.PostMessageW(ctypes.c_void_p(h), 0x0010, 0, 0)       # WM_CLOSE
+            end = time.monotonic() + wait
+            while found and time.monotonic() < end and mine():
+                time.sleep(0.2)
+            return len(found)
+        except Exception as e:
+            log.debug("看图窗没关掉：%s", e)
+            return 0
 
     def OpenMergeImages(self, who, msg, limit=9):
         """合并转发里的图片本机没有大图：在微信里点开这段聊天记录、逐张点成大图让微信下载（会动界面，
@@ -3054,6 +3121,10 @@ try:
     _GUARD.install(ctypes.windll.user32)
 except Exception as _e:
     log.warning("让路没装上，只在开始前等人停手：%s", _e)
+
+class _Loaded(BaseException):
+    """要的大图已经下到本机了（BaseException：wechatauto 的 except Exception 接不住，马上停）。"""
+
 
 GIVE_WAY_TIMES = 5             # 一件事最多停下来重来这么多次
 

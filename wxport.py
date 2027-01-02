@@ -173,13 +173,15 @@ class Media:
 
 
 def pay_notice(xml):
-    """收款助手的一条消息 → {amount, clerk}；不是「收款到账」的（退款、广告、账单）返回 None。"""
-    title = re.search(r'<title>(.*?)</title>', xml or '', re.S)
-    des = re.search(r'<des>(.*?)</des>', xml or '', re.S)
-    title, des = title.group(1) if title else '', des.group(1) if des else ''
-    if '到账' not in title or '退款' in title + des:
+    """收款助手的一条消息 → {amount, clerk}；不是收款到账的（退款、日报周报、广告）返回 None。
+    标题有两种：自己收的「微信支付收款100.00元(老顾客到店)」、当店员的「[店员消息]收款到账500.00元」，卡片抬头都是「收款到账通知」。"""
+    def part(tag, text=xml or ''):
+        m = re.search(r'<%s>(.*?)</%s>' % (tag, tag), text, re.S)
+        return m.group(1) if m else ''
+    title, des = part('title'), part('des')
+    if '退款' in title + des or not ('到账' in title or '微信支付收款' in title or '到账' in part('title', part('template_header'))):
         return None
-    m = re.search(r'收款金额\s*[￥¥]\s*([\d,]+(?:\.\d+)?)', des) or re.search(r'到账\s*[￥¥]?\s*([\d,]+(?:\.\d+)?)\s*元', title)
+    m = re.search(r'收款金额\s*[￥¥]\s*([\d,]+(?:\.\d+)?)', des)
     return {'amount': float(m.group(1).replace(',', '')), 'clerk': '店员消息' in title} if m else None
 
 

@@ -20,6 +20,7 @@ tests/test_wxport.py 会翻代码检查，绕开接口的会直接报错。
 import collections
 import contextlib
 import os
+import re
 import shutil
 
 ADAPTER_FILES = ('wxport.py', 'wxlink.py', 'wxutil.py', 'wxbot.py', 'dbfast.py', 'imgkey.py', 'wechat_accounts.py', 'record_opener.py',
@@ -42,12 +43,15 @@ MESSAGE = ('to_text', 'get_url', 'get_messages', 'shard', 'raw_content', 'msg_so
 
 READ = ('self_wxid', 'get_self_info', 'get_sessions', 'list_message_chats', 'get_nickname', 'nickname_map',
         'search_contact', 'get_groups', 'get_group_members', 'get_messages', 'page', 'count_by_year', 'count_each',
-        'own_moments', 'media')
+        'own_moments', 'pay_notices', 'media')
 
 MEDIA = ('image', 'voice', 'file', 'voice_text')    # voice_text：在微信那台把语音转成文字（2026-12-18，被控端装了 SenseVoice 时）
 ALBUM = ('keep', 'get', 'put', 'fetch')   # 日记相册放在被控端那台（client/album.py，2026-12-18 省流量）：keep 从微信存一张、get 取一张看（可以只要缩略图）、
 #                                          put 收主控以前存的、fetch 自己下朋友圈图片
 SEE = ('image', 'album')    # 被控端自己认图（client/see.py）：图片在那台内存里解密、交给模型，只传回文字
+
+
+PAY_HELPER = 'gh_f0a92aa7146c'      # 「微信收款助手」：客户扫收款码付了钱，它发一条「收款到账通知」
 
 
 class NotReady(RuntimeError):
@@ -166,6 +170,17 @@ class Media:
     def file(self, chat, shard, local_id, folder):
         """聊天里的一个文件；微信没下载过、已经清掉的返回 None。"""
         return self._m.download_file(chat, local_id, save_dir=folder, shard=shard)
+
+
+def pay_notice(xml):
+    """收款助手的一条消息 → {amount, clerk}；不是「收款到账」的（退款、广告、账单）返回 None。"""
+    title = re.search(r'<title>(.*?)</title>', xml or '', re.S)
+    des = re.search(r'<des>(.*?)</des>', xml or '', re.S)
+    title, des = title.group(1) if title else '', des.group(1) if des else ''
+    if '到账' not in title or '退款' in title + des:
+        return None
+    m = re.search(r'收款金额\s*[￥¥]\s*([\d,]+(?:\.\d+)?)', des) or re.search(r'到账\s*[￥¥]?\s*([\d,]+(?:\.\d+)?)\s*元', title)
+    return {'amount': float(m.group(1).replace(',', '')), 'clerk': '店员消息' in title} if m else None
 
 
 def _wxgf_jpg(m, data):
@@ -309,6 +324,32 @@ class Reader:
             with contextlib.suppress(Exception):
                 conn.close()
         return [(tid, x.decode('utf-8', 'replace') if isinstance(x, bytes) else str(x or '')) for tid, x in rows]
+
+    def pay_notices(self, since, limit=100):
+        """「微信收款助手」说到账的钱，新的在前：[{id, t, amount（元）, clerk（替别人当店员收的）}]，只给这几样。
+        服务号的消息在单独的库（biz_message_N.db）里。没有这个库的密钥就报错，**不去找密钥**（那要读微信内存）。"""
+        import hashlib
+        import wxbot
+        db, out = self._db, []
+        rels = [r for r, _, _ in db._db_files if re.match(r'^message[\\/]biz_message_\d+\.db$', r)]
+        rels = [r for r in rels if db._keys.get(r)]
+        if not rels:
+            raise LookupError('读不了微信收款助手的通知：没有服务号消息库的密钥')
+        table = 'Msg_' + hashlib.md5(PAY_HELPER.encode()).hexdigest()
+        for rel in rels:
+            conn = db._open(rel)
+            try:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    continue
+                rows = conn.execute('SELECT server_id, create_time, message_content FROM %s WHERE create_time >= ? '
+                                    'ORDER BY create_time DESC LIMIT ?' % table, (_int(since), _int(limit, 100))).fetchall()
+            finally:
+                conn.close()
+            for sid, t, body in rows:
+                got = pay_notice(wxbot._to_text(wxbot._decode_cell(body)))
+                if got:
+                    out.append(dict(got, id=str(sid), t=_int(t)))
+        return sorted(out, key=lambda x: -x['t'])[:_int(limit, 100)]
 
     def media(self):
         return Media(self._db)
